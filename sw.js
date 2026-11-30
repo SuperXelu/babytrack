@@ -1,7 +1,7 @@
 /* Service worker: permite abrir la app sin conexión.
    Estrategia "red primero" para los archivos de la app (así las actualizaciones
    llegan en cuanto hay internet) y caché como respaldo. No toca la API de GitHub. */
-const CACHE = 'babytrack-app-v3';
+const CACHE = 'babytrack-app-v4';
 const FILES = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-512.png',
   'js/util.js', 'js/crypto.js', 'js/store.js', 'js/who-data.js', 'js/control.js', 'js/leche.js', 'js/salud.js',
