@@ -183,6 +183,12 @@ const Gate = {
       <input class="input" id="w-pass" type="password" autocomplete="new-password">
       <input class="input mt" id="w-pass2" type="password" autocomplete="new-password" placeholder="Repite la contraseña">
       <button class="btn btn-primary btn-block mt" id="w-go">Conectar</button>
+      <div class="card mt" style="box-shadow:none">
+        <div class="bold">📲 ¿Ya lo usáis en otro móvil?</div>
+        <p class="small muted" style="margin:4px 0 8px">Pega aquí el enlace de <b>⚙️ Ajustes → Conectar otro móvil</b> y no tendrás que poner el token.</p>
+        <textarea class="input" id="w-link" rows="2" placeholder="https://.../#setup=..."></textarea>
+        <button class="btn btn-block mt" id="w-join">Usar enlace</button>
+      </div>
       <button class="btn btn-ghost btn-block mt small" id="w-local">Probar sin GitHub (datos solo en este dispositivo)</button>`,
     g => {
       $('#w-go', g).onclick = async () => {
@@ -193,6 +199,11 @@ const Gate = {
         if (pass.length < 4) return toast('La contraseña debe tener al menos 4 caracteres', { tone: 'warn' });
         if (pass !== pass2) return toast('Las contraseñas no coinciden', { tone: 'warn' });
         await this.connect({ owner, repo, token, user, pass, btn: $('#w-go', g) });
+      };
+      $('#w-join', g).onclick = () => {
+        const mm = $('#w-link', g).value.trim().match(/setup=([\w-]+)/);
+        if (!mm) return toast('Ese texto no contiene un enlace de configuración', { tone: 'warn' });
+        this.join(mm[1]);
       };
       $('#w-local', g).onclick = () => {
         const user = $('#w-user', g).value.trim() || 'Yo';
