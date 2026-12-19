@@ -125,7 +125,7 @@ const Gifts = {
   patch(id, fields) {
     Store.update(this.path(), d => {
       const g = d.gifts.find(x => x.id === id);
-      if (g) Object.assign(g, fields, { updatedAt: Date.now(), by: Store.user });
+      if (g) Object.assign(g, fields, { updatedAt: Ctl.stamp(g), by: Store.user });
     });
     this.render();
   },
@@ -220,7 +220,7 @@ const Gifts = {
     if (!ticket) fields.ticketUntil = '';
     Store.update(this.path(), d => {
       const g = existing && d.gifts.find(x => x.id === id);
-      if (g) Object.assign(g, fields, { updatedAt: Date.now(), by: Store.user });
+      if (g) Object.assign(g, fields, { updatedAt: Ctl.stamp(g), by: Store.user });
       else d.gifts.push({ id, createdAt: new Date().toISOString(), ...fields, updatedAt: Date.now(), by: Store.user });
     });
     Sheet.close();

@@ -24,6 +24,10 @@ function nowHHMM() {
   const d = new Date();
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
+/** Al teclear el año, el navegador avisa con fechas a medias (0002, 0020, 0202...): se ignoran */
+function saneDate(iso, min = '2000-01-01', max = '2100-12-31') {
+  return /^\d{4}-\d{2}-\d{2}$/.test(iso || '') && iso >= min && iso <= max;
+}
 function parseISO(iso) {
   if (!iso) return new Date();
   const [y, m, d] = iso.split('-').map(Number);
@@ -139,6 +143,7 @@ function toast(msg, opts = {}) {
     el.appendChild(b);
   }
   wrap.appendChild(el);
+  while (wrap.children.length > 2) wrap.firstElementChild.remove();
   setTimeout(() => el.classList.add('out'), opts.ms || 3200);
   setTimeout(() => el.remove(), (opts.ms || 3200) + 400);
 }

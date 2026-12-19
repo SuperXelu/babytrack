@@ -31,8 +31,7 @@
           </div>
         </button>
         <nav class="topnav" aria-label="Secciones">
-          <button data-view="registro" class="on">📝 Registro</button>
-          <button data-view="calendario">📅 Calendario</button>
+          <button data-view="dia" class="on">☀️ Apuntar y El día</button>
           <button data-view="graficas">📊 Gráficas</button>
           <button data-view="salud">🩺 Salud</button>
           <button data-view="leche">🥛 Leche</button>
@@ -46,7 +45,7 @@
 
     <main>
       <section class="view active" id="view-registro"></section>
-      <section class="view" id="view-calendario"></section>
+      <section class="view" id="view-dia"></section>
       <section class="view" id="view-graficas"></section>
       <section class="view" id="view-salud"></section>
       <section class="view" id="view-leche"></section>
@@ -55,8 +54,8 @@
     </main>
 
     <nav class="bottomnav">
-      <button data-view="registro" class="on"><span>📝</span>Registro</button>
-      <button data-view="calendario"><span>📅</span>Calendario</button>
+      <button data-view="registro" class="on"><span>📝</span>Apuntar</button>
+      <button data-view="dia"><span>☀️</span>El día</button>
       <button data-view="graficas"><span>📊</span>Gráficas</button>
       <button data-view="salud"><span>🩺</span>Salud</button>
       <button id="nav-more"><span>☰</span>Más</button>
@@ -73,6 +72,7 @@
   </div>
   <div id="toasts"></div>
 
+  <script src="js/config.js"></script>
   <script src="js/util.js"></script>
   <script src="js/crypto.js"></script>
   <script src="js/store.js"></script>
@@ -80,6 +80,7 @@
   <script src="js/control.js"></script>
   <script src="js/leche.js"></script>
   <script src="js/salud.js"></script>
+  <script src="js/sueno.js"></script>
   <script src="js/charts.js"></script>
   <script src="js/permisos.js"></script>
   <script src="js/regalos.js"></script>

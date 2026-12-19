@@ -146,6 +146,19 @@ class GitHubBackend {
     const p = path.split('/').map(encodeURIComponent).join('/');
     return `https://api.github.com/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/contents/${p}`;
   }
+  /** fetch con límite de tiempo: si la red se queda colgada (p. ej. al suspender el PC) se reintenta después */
+  async req(url, opt = {}, ms = 25000) {
+    const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
+    try {
+      const res = await fetch(url, { ...opt, signal: c.signal });
+      const body = new Uint8Array(await res.arrayBuffer()); // la descarga también cuenta para el límite
+      return new Response([204, 205, 304].includes(res.status) ? null : body, { status: res.status, headers: res.headers });
+    } catch (e) {
+      const err = new Error(e.name === 'AbortError' ? 'GitHub tarda demasiado en responder' : 'Sin conexión');
+      err.network = true;
+      throw err;
+    } finally { clearTimeout(t); }
+  }
   headers(accept) {
     return {
       Authorization: `Bearer ${this.token}`,
@@ -153,7 +166,7 @@ class GitHubBackend {
     };
   }
   async get(path) {
-    const res = await fetch(this.url(path) + '?t=' + Date.now(), {
+    const res = await this.req(this.url(path) + '?t=' + Date.now(), {
       headers: this.headers('application/vnd.github.raw+json'), cache: 'no-store'
     });
     if (res.status === 404) return null;
@@ -164,7 +177,7 @@ class GitHubBackend {
   async put(path, bytes, sha, message) {
     const body = { message, content: bytesToB64(bytes) };
     if (sha) body.sha = sha;
-    const res = await fetch(this.url(path), {
+    const res = await this.req(this.url(path), {
       method: 'PUT', headers: { ...this.headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body)
     });
     if (res.status === 409 || res.status === 422) {
@@ -175,18 +188,18 @@ class GitHubBackend {
     return j.content && j.content.sha;
   }
   async del(path, message) {
-    const meta = await fetch(this.url(path), { headers: this.headers(), cache: 'no-store' });
+    const meta = await this.req(this.url(path), { headers: this.headers(), cache: 'no-store' });
     if (meta.status === 404) return;
     if (!meta.ok) throw await this.err(meta);
     const { sha } = await meta.json();
-    const res = await fetch(this.url(path), {
+    const res = await this.req(this.url(path), {
       method: 'DELETE', headers: { ...this.headers(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ message, sha })
     });
     if (!res.ok && res.status !== 404) throw await this.err(res);
   }
   async check() {
-    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}`, {
+    const res = await this.req(`https://api.github.com/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}`, {
       headers: this.headers(), cache: 'no-store'
     });
     if (!res.ok) throw await this.err(res);
@@ -204,7 +217,7 @@ class GitHubBackend {
 
 /** Simula un repositorio dentro del propio navegador (para probar sin GitHub) */
 class LocalBackend {
-  key(path) { return 'bt_localrepo:' + path; }
+  key(path) { return APP.id + '_localrepo:' + path; }
   async get(path) {
     const v = localStorage.getItem(this.key(path));
     if (v == null) return null;
@@ -252,11 +265,12 @@ const Store = {
       this._polling = true;
       setInterval(() => { if (document.visibilityState === 'visible') this.syncAll(); }, 45000);
       document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.syncAll(); });
+      window.addEventListener('pageshow', e => { if (e.persisted) this.syncAll(); });
       window.addEventListener('online', () => this.syncAll());
     }
   },
 
-  lsKey(path) { return `bt_doc:${this.scope}:${path}`; },
+  lsKey(path) { return `${APP.id}_doc:${this.scope}:${path}`; },
 
   /** Abre (o crea) un documento. Devuelve sus datos locales al instante. */
   open(path, type) {
@@ -281,7 +295,7 @@ const Store = {
       localStorage.setItem(this.lsKey(path), JSON.stringify({ data: d.data, dirty: d.dirty }));
     } catch (e) {
       console.error('No se pudo guardar en el móvil', e);
-      toast('⚠️ Memoria del navegador llena', { tone: 'warn' });
+      toast('⚠️ No queda sitio en el navegador: lo último no se ha guardado. Descarga una copia en ⚙️ Ajustes', { tone: 'err', ms: 8000 });
     }
   },
 
@@ -312,7 +326,7 @@ const Store = {
       } catch (e) {
         console.warn('Sync', e);
         if (e.auth) this.setStatus('error', 'Token de GitHub no válido o caducado');
-        else if (!navigator.onLine || e instanceof TypeError) this.setStatus('offline', 'Sin conexión: se guarda en el móvil');
+        else if (!navigator.onLine || e.network) this.setStatus('offline', `${e.message}: lo apuntado se guarda aquí y se subirá solo`);
         else this.setStatus('error', e.message);
       } finally {
         this._syncing = null;
@@ -325,6 +339,8 @@ const Store = {
   async syncDoc(path) {
     const d = this.docs[path];
     const T = DOC_TYPES[d.type];
+    // Modo «solo en este móvil»: el documento ya está guardado; no hace falta una segunda copia
+    if (this.scope === 'local' && d.loaded) { d.dirty = false; this.persist(path); return; }
     for (let attempt = 0; attempt < 5; attempt++) {
       const rev0 = d.rev;
       const localSnap = d.data;
@@ -375,10 +391,10 @@ const Store = {
   },
 
   /* ---------------- Fotos (binarios) ---------------- */
-  pendingKey() { return `bt_pending_blobs:${this.scope}`; },
+  pendingKey() { return `${APP.id}_pending_blobs:${this.scope}`; },
   pendingList() { try { return JSON.parse(localStorage.getItem(this.pendingKey()) || '[]'); } catch (_) { return []; } },
   setPending(list) { localStorage.setItem(this.pendingKey(), JSON.stringify(list)); },
-  blobKey(path) { return `bt_blob:${this.scope}:${path}`; },
+  blobKey(path) { return `${APP.id}_blob:${this.scope}:${path}`; },
 
   putBlob(path, dataUrl) {
     try {
@@ -415,7 +431,7 @@ const Store = {
   async cachePut(path, bytes) {
     try {
       if (!('caches' in window)) return;
-      const c = await caches.open('bt-fotos');
+      const c = await caches.open(APP.id + '-fotos');
       await c.put(new Request('/__fotos/' + this.scope + '/' + path), new Response(bytes, { headers: { 'Content-Type': 'image/jpeg' } }));
     } catch (_) { /* sin caché */ }
   },
@@ -428,7 +444,7 @@ const Store = {
     if (this.blobUrls[path]) return this.blobUrls[path];
     try {
       if ('caches' in window) {
-        const c = await caches.open('bt-fotos');
+        const c = await caches.open(APP.id + '-fotos');
         const hit = await c.match('/__fotos/' + this.scope + '/' + path);
         if (hit) return (this.blobUrls[path] = URL.createObjectURL(await hit.blob()));
       }

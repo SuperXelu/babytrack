@@ -10,6 +10,8 @@ const Svg = {
     const col = window.innerWidth >= 900 ? (main - 12) / 2 : main; // en PC las gráficas van en 2 columnas
     return Math.max(340, Math.min(720, Math.round(col - 30)));
   },
+  /** Número de eje: con decimales solo si hacen falta */
+  tick(v) { return Number(v.toFixed(2)).toLocaleString('es-ES'); },
   /** Barras apiladas por día. series: [{key,label,color}] ; rows: [{label, ...values}] */
   bars(rows, series, { h = 200, unit = '', lineKey, lineColor, lineLabel } = {}) {
     if (!rows.length) return '<div class="empty">Sin datos</div>';
@@ -22,7 +24,7 @@ const Svg = {
     for (let i = 0; i <= 4; i++) {
       const v = nice * i / 4, y = padT + ih - ih * i / 4;
       out += `<line class="axis" x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" stroke-dasharray="${i ? '3 4' : ''}"/>`;
-      out += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end">${Math.round(v)}${unit}</text>`;
+      out += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end">${this.tick(v)}${unit}</text>`;
     }
     const every = Math.ceil(rows.length / Math.max(5, Math.floor(W / 48)));
     rows.forEach((r, i) => {
@@ -39,11 +41,14 @@ const Svg = {
     });
     if (lineKey) {
       const lmax = this.nice(Math.max(1, ...rows.map(r => r[lineKey] || 0)));
-      const pts = rows.map((r, i) => r[lineKey] != null ? [padL + i * bw + bw / 2, padT + ih - ih * (r[lineKey] || 0) / lmax, r] : null).filter(Boolean);
+      const pts = rows.map((r, i) => r[lineKey] != null ? [padL + i * bw + bw / 2, padT + ih - ih * (r[lineKey] || 0) / lmax, r, i] : null).filter(Boolean);
       if (pts.length) {
-        out += `<polyline fill="none" stroke="${lineColor}" stroke-width="2.5" points="${pts.map(p => p[0] + ',' + p[1]).join(' ')}"/>`;
+        // La línea se corta en los días sin datos: no inventa lo que falta
+        const runs = [];
+        pts.forEach((p, k) => { if (k && pts[k - 1][3] === p[3] - 1) runs[runs.length - 1].push(p); else runs.push([p]); });
+        runs.filter(r => r.length > 1).forEach(r => { out += `<polyline fill="none" stroke="${lineColor}" stroke-width="2.5" points="${r.map(p => p[0] + ',' + p[1]).join(' ')}"/>`; });
         pts.forEach(p => { out += `<circle cx="${p[0]}" cy="${p[1]}" r="3.5" fill="${lineColor}"><title>${esc(p[2].label)} · ${esc(lineLabel)}: ${p[2][lineKey]}</title></circle>`; });
-        for (let i = 0; i <= 4; i++) out += `<text x="${W - padR + 6}" y="${padT + ih - ih * i / 4 + 4}" style="fill:${lineColor}">${Math.round(lmax * i / 4)}</text>`;
+        for (let i = 0; i <= 4; i++) out += `<text x="${W - padR + 6}" y="${padT + ih - ih * i / 4 + 4}" style="fill:${lineColor}">${this.tick(lmax * i / 4)}</text>`;
       }
     }
     return out + '</svg>';
@@ -56,7 +61,7 @@ const Svg = {
     const W = this.W, padL = 48, padR = 12, padT = 12, padB = 26;
     const iw = W - padL - padR, ih = h - padT - padB;
     let lo = Math.min(...all.map(p => p.v)), hi = Math.max(...all.map(p => p.v));
-    if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+    if (hi - lo < 1e-9) { const m = Math.abs(hi) * 0.04 || 1; lo -= m; hi += m; }
     const pad = (hi - lo) * 0.12; lo -= pad; hi += pad;
     const t0 = minTs != null ? minTs : Math.min(...all.map(p => p.ts));
     let t1 = maxTs != null ? maxTs : Math.max(...all.map(p => p.ts));
@@ -73,6 +78,7 @@ const Svg = {
     const step = Math.max(1, Math.ceil(days / Math.max(4, Math.floor(W / 80))));
     for (let d = 0; d <= days; d += step) {
       const ts = t0 + d * 86400000;
+      if (ts > t1) break;
       const dt = new Date(ts);
       out += `<text x="${X(ts)}" y="${h - 8}" text-anchor="middle">${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}</text>`;
     }
@@ -121,7 +127,7 @@ const Svg = {
 
   nice(max) {
     const p = Math.pow(10, Math.floor(Math.log10(max)));
-    for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= max) return m * p;
+    for (const m of [1, 2, 4, 6, 8, 10]) if (m * p >= max) return m * p;
     return 10 * p;
   }
 };
@@ -147,7 +153,11 @@ const ChartsView = {
     const stats = days.map(d => dayStats(d, entries, feeds));
     const sum = k => stats.reduce((a, s) => a + (s[k] || 0), 0);
     const sleepDays = stats.filter(s => s.sleepMin > 0);
-    const active = stats.filter(s => s.feeds || s.pipi || s.caca || s.pumpN).length || 1;
+    // Las medias «al día» no cuentan hoy, que está a medias (salvo que sea el único día)
+    const whole = stats.length > 1 ? stats.filter(s => s.date !== isoDate()) : stats;
+    const active = whole.filter(s => s.feeds || s.pipi || s.caca || s.pumpN).length || 1;
+    const per = k => whole.reduce((a, s) => a + (s[k] || 0), 0) / active;
+    const goodSleep = whole.filter(s => s.sleepMin >= Sueno.goodMin());
     const inRange = e => e.date >= this.from && e.date <= this.to;
     const weights = entries.filter(e => e.category === 'weight').sort((a, b) => toTs(a.date, a.time) - toTs(b.date, b.time));
     const heights = entries.filter(e => e.category === 'height').sort((a, b) => toTs(a.date, a.time) - toTs(b.date, b.time));
@@ -177,13 +187,13 @@ const ChartsView = {
       </div>
 
       <div class="kpis">
-        <div class="stat"><div class="k">🍼 Tomas / día</div><div class="v">${fmtNum(pFeeds.length / active, 1)}</div><div class="s">${pFeeds.length} tomas en el periodo</div></div>
+        <div class="stat"><div class="k">🍼 Tomas / día</div><div class="v">${fmtNum(per('feeds'), 1)}</div><div class="s">${pFeeds.length} tomas en el periodo</div></div>
         <div class="stat"><div class="k">⏱ Intervalo medio</div><div class="v">${fmtDur(avgGap)}</div><div class="s">entre inicio de tomas</div></div>
-        <div class="stat"><div class="k">🍼 ml por toma</div><div class="v">${avgMl ? Math.round(avgMl) : '—'}</div><div class="s">${Math.round(sum('ml') / active)} ml/día (LM ${sum('mlLM')} · LA ${sum('mlLA')})</div></div>
-        <div class="stat"><div class="k">💧💩 Pañales / día</div><div class="v">${fmtNum((sum('pipi') + sum('caca')) / active, 1)}</div><div class="s">Pipí ${sum('pipi')} · Caca ${sum('caca')}</div></div>
-        <div class="stat"><div class="k">🧴 Extracción</div><div class="v">${Math.round(sum('pumpMl') / active)} ml/día</div><div class="s">${sum('pumpMl')} ml · ${sum('pumpN')} sesiones</div></div>
+        <div class="stat"><div class="k">🍼 ml por toma</div><div class="v">${avgMl ? Math.round(avgMl) : '—'}</div><div class="s">${Math.round(per('ml'))} ml/día (LM ${sum('mlLM')} · LA ${sum('mlLA')})</div></div>
+        <div class="stat"><div class="k">💧💩 Pañales / día</div><div class="v">${fmtNum(per('pipi') + per('caca'), 1)}</div><div class="s">Pipí ${sum('pipi')} · Caca ${sum('caca')}</div></div>
+        <div class="stat"><div class="k">🧴 Extracción</div><div class="v">${Math.round(per('pumpMl'))} ml/día</div><div class="s">${sum('pumpMl')} ml · ${sum('pumpN')} sesiones</div></div>
         <div class="stat"><div class="k">⚖️ Último peso</div><div class="v">${lastW ? fmtKg(lastW.weightKg) : '—'}</div><div class="s">${lastW && firstW && lastW !== firstW ? `${lastW.weightKg - firstW.weightKg >= 0 ? '+' : ''}${Math.round((lastW.weightKg - firstW.weightKg) * 1000)} g en el periodo` : 'sin variación'}</div></div>
-        <div class="stat"><div class="k">😴 Sueño / día</div><div class="v">${sleepDays.length ? fmtDur(sleepDays.reduce((a, s) => a + s.sleepMin, 0) / sleepDays.length) : '—'}</div><div class="s">${sleepDays.length ? `en ${sleepDays.length} días con sueño apuntado` : 'sin sueños registrados'}</div></div>
+        <div class="stat"><div class="k">😴 Sueño / día</div><div class="v">${goodSleep.length ? fmtDur(goodSleep.reduce((a, s) => a + s.sleepMin, 0) / goodSleep.length) : '—'}</div><div class="s">${goodSleep.length ? `en ${goodSleep.length} día${goodSleep.length === 1 ? '' : 's'} bien apuntado${goodSleep.length === 1 ? '' : 's'}` : sleepDays.length ? 'faltan sueños por apuntar' : 'sin sueños registrados'}</div></div>
         <div class="stat"><div class="k">🛁 Baños</div><div class="v">${sum('baths')}</div><div class="s">en el periodo</div></div>
       </div>
 
@@ -213,9 +223,10 @@ const ChartsView = {
           <div class="legend"><span><i style="background:var(--c-weight)"></i>Farmacia / casa</span><span><i style="background:var(--c-height)"></i>Centro de salud</span></div>
         </div>
         <div class="card"><h3 class="card-title">Sueño por día (horas)</h3>
-          ${sleepDays.length ? Svg.bars(stats.map(s => ({ label: rowsLabel(s), h: Math.round(s.sleepMin / 6) / 10 })),
-            [{ key: 'h', label: 'Horas de sueño', color: 'var(--c-sleep)' }], { h: 170, unit: 'h' }) : '<div class="empty">Aún no hay sueños registrados.<br>Usa el cronómetro 😴 en Registro.</div>'}
+          ${sleepDays.length ? Svg.bars(stats.map(s => { const d = Sueno.day(s.date, entries); return { label: rowsLabel(s), n: Math.round(d.night / 6) / 10, d: Math.round(d.nap / 6) / 10, l: d.longest ? Math.round(d.longest / 6) / 10 : null }; }),
+            [{ key: 'n', label: 'Noche', color: 'var(--c-sleep)' }, { key: 'd', label: 'Siestas', color: 'var(--c-nap)' }], { h: 200, unit: 'h', lineKey: 'l', lineColor: 'var(--c-height)', lineLabel: 'Tramo más largo (h)' }) + '<div class="legend"><span><i style="background:var(--c-sleep)"></i>Noche</span><span><i style="background:var(--c-nap)"></i>Siestas</span><span><i style="background:var(--c-height)"></i>Tramo más largo (eje dcho.)</span></div>' : '<div class="empty">Aún no hay sueños registrados.<br>Usa 😴 «Empieza a dormir» en Apuntar.</div>'}
         </div>
+        ${Sueno.trendsHtml(entries)}
       </div>
 
       <h2 class="section-h">📈 Crecimiento: percentiles OMS</h2>
@@ -254,8 +265,8 @@ const ChartsView = {
 
     const ss = $('#g-sex', el); if (ss) ss.onclick = () => Children.form(App.child);
     $$('[data-p]', el).forEach(b => b.onclick = () => { this.setPreset(b.dataset.p === 'birth' ? 'birth' : Number(b.dataset.p)); this.render(); });
-    $('#g-from', el).onchange = ev => { if (ev.target.value) { this.from = ev.target.value; this.preset = null; this.render(); } };
-    $('#g-to', el).onchange = ev => { if (ev.target.value) { this.to = ev.target.value; this.preset = null; this.render(); } };
+    $('#g-from', el).onchange = ev => { if (saneDate(ev.target.value, App.child.birthDate, isoDate())) { this.from = ev.target.value; if (this.to < this.from) this.to = isoDate(); this.preset = null; this.render(); } };
+    $('#g-to', el).onchange = ev => { if (saneDate(ev.target.value, App.child.birthDate, isoDate())) { this.to = ev.target.value; if (this.from > this.to) this.from = App.child.birthDate; this.preset = null; this.render(); } };
     $('#g-pdf', el).onclick = () => window.print();
   },
 

@@ -17,6 +17,8 @@ const CATS = {
   sleep: { icon: '😴', label: 'Sueño', color: 'var(--c-sleep)' },
   med: { icon: '💊', label: 'Medicina / vitamina', color: 'var(--c-med)' }
 };
+const SLEEP_HOW = [['solo', 'Solo'], ['brazos', 'En brazos'], ['porteo', 'Porteo'], ['pecho', 'Al pecho'], ['biberon', 'Con biberón'], ['paseo', 'Paseando']];
+const SLEEP_WHERE = [['cuna', 'Cuna'], ['cama', 'Cama'], ['carrito', 'Carrito'], ['coche', 'Coche']];
 const STORAGE_LABELS = { uso: '🍼 Uso directo', nevera: '🧊 Nevera', congelador: '❄️ Congelador' };
 const LOC_LABELS = { farmacia: 'Farmacia', centro_salud: 'Centro de salud', casa: 'Casa', hospital: 'Hospital' };
 const CLOTH_LABELS = { desnudo: 'Desnudo', panal: 'En pañal', vestido_panal: 'Vestido + pañal' };
@@ -27,8 +29,22 @@ const SIDE_LABELS = { I: 'Izquierdo', D: 'Derecho', 'I+D': 'Ambos' };
 const Ctl = {
   path() { return `ninos/${App.childId}/control.json`; },
   data() { return Store.get(this.path()); },
-  all() { return (this.data() ? this.data().entries : []).filter(e => !e.deleted); },
-  byDate(iso) { return this.all().filter(e => e.date === iso); },
+  _c: {},
+  /** Registros vigentes. Se recalcula solo cuando los datos cambian */
+  all() {
+    const doc = Store.docs[this.path()];
+    if (!doc) return [];
+    const c = this._c;
+    if (c.data !== doc.data || c.rev !== doc.rev) {
+      const all = doc.data.entries.filter(e => !e.deleted), days = new Map();
+      for (const e of all) { if (!days.has(e.date)) days.set(e.date, []); days.get(e.date).push(e); }
+      this._c = { data: doc.data, rev: doc.rev, all, days };
+    }
+    return this._c.all;
+  },
+  byDate(iso) { this.all(); return (this._c.days && this._c.days.get(iso)) || []; },
+  /** Marca de cambio: nunca anterior a la que ya tenía, aunque un móvil lleve mal la hora */
+  stamp(e) { return Math.max(Date.now(), (e.updatedAt || 0) + 1); },
 
   add(fields, { silent } = {}) {
     const e = { id: uid(fields.category.slice(0, 3)), note: '', ...fields, updatedAt: Date.now(), by: Store.user };
@@ -55,14 +71,14 @@ const Ctl = {
   edit(id, patch) {
     Store.update(this.path(), d => {
       const e = d.entries.find(x => x.id === id);
-      if (e) Object.assign(e, patch, { updatedAt: Date.now(), by: Store.user });
+      if (e) Object.assign(e, patch, { updatedAt: this.stamp(e), by: Store.user });
     });
     App.render();
   },
   remove(id, quiet) {
     Store.update(this.path(), d => {
       const e = d.entries.find(x => x.id === id);
-      if (e) Object.assign(e, { deleted: true, updatedAt: Date.now(), by: Store.user });
+      if (e) Object.assign(e, { deleted: true, updatedAt: this.stamp(e), by: Store.user });
     });
     if (!quiet) toast('Registro borrado');
     App.render();
@@ -94,7 +110,7 @@ function describe(e) {
       const min = (end - toTs(e.date, e.time)) / 60000;
       return e.running
         ? { icon: '😴', title: 'Durmiendo…', sub: `desde ${e.time} · ${fmtDur(min)}`, color: 'var(--c-sleep)' }
-        : { icon: '😴', title: `Sueño ${fmtDur(min)}`, sub: `${e.time} → ${e.endTime}${e.endDate && e.endDate !== e.date ? ' (' + fmtDateShort(e.endDate) + ')' : ''}`, color: 'var(--c-sleep)' };
+        : { icon: Sueno.isNight(e) ? '🌙' : '😴', title: `${Sueno.isNight(e) ? 'Noche' : 'Siesta'} ${fmtDur(min)}`, sub: [`${e.time} → ${e.endTime}${e.endDate && e.endDate !== e.date ? ' (' + fmtDateShort(e.endDate) + ')' : ''}`, (SLEEP_HOW.find(x => x[0] === e.how) || [])[1], (SLEEP_WHERE.find(x => x[0] === e.where) || [])[1]].filter(Boolean).join(' · '), color: 'var(--c-sleep)' };
     }
     case 'med': return { icon: '💊', title: e.medName || 'Medicina', sub: e.dose || '', color: 'var(--c-med)' };
     default: return { icon: '•', title: e.category, color: 'var(--muted)' };
@@ -106,19 +122,6 @@ function sleepEnd(e) {
   if (e.running || !e.endTime) return Math.max(Date.now(), toTs(e.date, e.time));
   return toTs(e.endDate || e.date, e.endTime);
 }
-/** Minutos de sueño dentro de un día concreto (los sueños que cruzan medianoche se reparten) */
-function sleepMinutesInDay(iso, entries) {
-  const d0 = toTs(iso, '00:00'), d1 = d0 + 86400000;
-  let min = 0, n = 0;
-  for (const e of entries) {
-    if (e.category !== 'sleep') continue;
-    const a = toTs(e.date, e.time), b = sleepEnd(e);
-    const o = Math.min(b, d1) - Math.max(a, d0);
-    if (o > 0) { min += o / 60000; if (e.date === iso) n++; }
-  }
-  return { min, n };
-}
-
 /* ---------------- Análisis de tomas ---------------- */
 /** Agrupa biberones y tomas de pecho cercanas en "tomas" y calcula el intervalo con la anterior */
 function computeFeeds(entries) {
@@ -147,7 +150,7 @@ function computeFeeds(entries) {
 }
 
 function dayStats(iso, entries = Ctl.all(), feeds = computeFeeds(entries)) {
-  const day = entries.filter(e => e.date === iso);
+  const day = entries === Ctl.all() ? Ctl.byDate(iso) : entries.filter(e => e.date === iso);
   const s = {
     date: iso, pipi: 0, caca: 0, pumpMl: 0, pumpN: 0, mlLM: 0, mlLA: 0, bottleN: 0,
     breastN: 0, breastMin: 0, weights: [], heights: [], baths: 0, meds: 0
@@ -162,8 +165,8 @@ function dayStats(iso, entries = Ctl.all(), feeds = computeFeeds(entries)) {
     else if (e.category === 'bath') s.baths++;
     else if (e.category === 'med') s.meds++;
   }
-  const sl = sleepMinutesInDay(iso, entries);
-  s.sleepMin = sl.min; s.sleepN = sl.n;
+  const sl = Sueno.day(iso, entries); // de 7:00 a 7:00, igual que en «El día» y en la gráfica
+  s.sleepMin = sl.total; s.sleepN = sl.naps;
   s.ml = s.mlLM + s.mlLA;
   const df = feeds.filter(g => g.date === iso);
   s.feeds = df.length;
@@ -177,104 +180,150 @@ function dayStats(iso, entries = Ctl.all(), feeds = computeFeeds(entries)) {
   return s;
 }
 
-/* ---------------- Vista Registro ---------------- */
+/* ---------------- Vista Apuntar: solo para introducir datos ---------------- */
 const RegistroView = {
-  render() {
-    const el = $('#view-registro');
-    const iso = App.selDate;
-    const isToday = iso === isoDate();
-    const entries = Ctl.all();
-    const feeds = computeFeeds(entries);
-    const s = dayStats(iso, entries, feeds);
+  entryDate: null, // día en el que se apunta (null = siempre hoy)
+  qMl: null,       // cantidad del biberón rápido (null = media por toma de ayer)
+  qType: null,
 
-    const datebar = `
-      <div class="datebar">
-        <button class="icon-btn" data-nav="-1" aria-label="Día anterior">◀</button>
-        <div class="date-label">${esc(relDayLabel(iso))}
-          <small>${esc(isToday ? fmtDateLong(iso) : babyAge(App.child.birthDate, iso))}</small>
-          <input type="date" id="reg-date" value="${iso}" aria-label="Elegir fecha">
-        </div>
-        <button class="icon-btn" data-nav="1" aria-label="Día siguiente">▶</button>
-        ${isToday ? '' : '<button class="btn btn-sm" data-today="1">Hoy</button>'}
-      </div>`;
-    const nowCard = isToday ? `<div class="card" id="now-card">${this.nowHtml(entries, feeds)}</div>` : '';
-    const timers = `<div class="card" id="timers-card">${Timers.html()}</div>`;
-    const register = `
-          <div class="card register-card">
-            <h3 class="card-title">Registrar en ${isToday ? 'hoy' : esc(fmtDateES(iso))}</h3>
-            ${this.timeHtml()}
-            <div class="qa-grid">
-              <button class="qa qa-pipi" data-qa="pipi"><span>💧</span>Pipí</button>
-              <button class="qa qa-caca" data-qa="caca"><span>💩</span>Caca</button>
-              <button class="qa qa-ambos" data-qa="ambos"><span>💧💩</span>Ambos</button>
-              <button class="qa qa-bottle" data-qa="bottle"><span>🍼</span>Biberón</button>
-              <button class="qa qa-breast" data-qa="breast"><span>🤱</span>Pecho</button>
-              <button class="qa qa-pump" data-qa="pump"><span>🧴</span>Extracción</button>
-              <button class="qa qa-bath" data-qa="bath"><span>🛁</span>Baño</button>
-              <button class="qa qa-weight" data-qa="weight"><span>⚖️</span>Peso</button>
-              <button class="qa qa-height" data-qa="height"><span>📏</span>Medidas</button>
-              <button class="qa qa-sleep" data-qa="sleep"><span>😴</span>Sueño</button>
-              <button class="qa qa-med" data-qa="med"><span>💊</span>Medicina</button>
-            </div>
-            <p class="tiny muted" style="margin:8px 2px 0">Todo se apunta a la hora de arriba. Para corregir un registro ya guardado, tócalo en la lista del día.</p>
-          </div>`;
-    const summary = `
-          <div class="card">
-            <h3 class="card-title">Resumen del día</h3>
-            ${this.statsHtml(s)}
-          </div>`;
-    const list = `
-          <div class="card">
-            <div class="row-between"><h3 class="card-title">Registros del día (${Ctl.byDate(iso).length})</h3><span class="tiny muted">toca uno para editarlo</span></div>
-            ${this.timelineHtml(iso, entries, feeds)}
-          </div>`;
+  date() { return this.entryDate || isoDate(); },
+  /** En PC va fijo a la derecha de «El día»; en móvil es su propia pestaña */
+  slot() { return App.isDesktop() ? $('#apuntar-slot') : $('#view-registro'); },
 
-    if (App.isDesktop()) {
-      // Vista PC: calendario + historial a la izquierda, registro a la derecha (como la app original)
-      el.innerHTML = `<div class="desk-reg">
-        <div>${CalendarView.cardHtml(CalendarView.month || iso.slice(0, 7), entries, feeds, true)}${summary}${list}</div>
-        <div class="desk-side">${datebar}${timers}${register}${nowCard}</div>
-      </div>`;
-      CalendarView.bind(el, true);
-    } else {
-      el.innerHTML = datebar + timers + nowCard + register + summary + list;
+  /** Media por toma de ayer (o del último día con biberones), redondeada a 5 ml */
+  defaultMl() {
+    const entries = Ctl.all(), feeds = computeFeeds(entries);
+    for (let i = 1; i <= 7; i++) {
+      const avg = dayStats(addDays(isoDate(), -i), entries, feeds).avgMl;
+      if (avg) return { ml: Math.max(5, Math.round(avg / 5) * 5), raw: Math.round(avg), label: i === 1 ? 'ayer' : `hace ${i} días` };
     }
-    Timers.bind(el);
-    const nc = $('#now-card', el); if (nc) this.bindNow(nc);
-
-    $$('[data-nav]', el).forEach(b => b.onclick = () => App.setDate(addDays(iso, Number(b.dataset.nav))));
-    const today = $('[data-today]', el); if (today) today.onclick = () => App.setDate(isoDate());
-    $('#reg-date', el).onchange = ev => ev.target.value && App.setDate(ev.target.value);
-    $$('[data-qa]', el).forEach(b => b.onclick = () => this.quick(b.dataset.qa));
-    $$('[data-entry]', el).forEach(b => b.onclick = () => EntryForm.open(b.dataset.entry));
-    this.bindTime(el);
+    const last = Ctl.all().filter(e => e.category === 'bottle').pop();
+    return { ml: last ? last.ml : 60, raw: null, label: '' };
+  },
+  bottleType() {
+    if (this.qType) return this.qType;
+    const last = Ctl.all().filter(e => e.category === 'bottle').pop();
+    return last && last.bottleType === 'LA' ? 'LA' : 'LM';
+  },
+  ago(pred) {
+    let best = -1;
+    const now = Date.now();
+    for (const e of Ctl.all()) if (pred(e)) { const t = toTs(e.date, e.time); if (t <= now && t > best) best = t; }
+    return best < 0 ? 'sin datos' : 'hace ' + fmtDur((now - best) / 60000);
   },
 
-  /* ----- Hora de registro: "ahora" automática o una hora elegida a mano ----- */
-  manual: null, // { time, date, setAt } cuando se ha elegido una hora a mano
+  render() {
+    const el = this.slot();
+    if (!el) return;
+    const keep = el.scrollTop;
+    const sl = Timers.running('sleep'), br = Timers.running('breast');
+    const def = this.defaultMl(), ml = this.qMl == null ? def.ml : this.qMl, type = this.bottleType();
+    const wake = Sueno.lastWake();
+    const qa = (k, icon, label, sub) => `<button class="qa qa-${k}" data-qa="${k}"><span>${icon}</span>${label}${sub ? `<small>${sub}</small>` : ''}</button>`;
+    const pending = Health.pendingToday();
+    const recent = Ctl.all().filter(e => e.by !== 'importado').sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 4);
 
-  /** Hora que se usará al registrar */
+    el.innerHTML = `
+      ${Backup.due() ? `<div class="card copy-due"><div><b>💾 Toca hacer una copia</b><div class="tiny">Última: ${Backup.lastText()}. Los datos solo están en este móvil.</div></div><button class="btn btn-sm btn-primary" id="copy-now">Descargar</button></div>` : ''}
+      <div class="card register-card">
+        ${this.timeHtml()}
+        <h3 class="card-title">⚡ Rápido</h3>
+        <button class="qa-wide ${sl ? 'awake' : ''}" data-t="${sl ? 'wake' : 'sleep'}">
+          <span>${sl ? '☀️' : '😴'}</span>
+          <div><b>${sl ? 'Se ha despertado' : 'Empieza a dormir'}</b><small>${sl ? `Duerme desde las ${esc(sl.time)} · ${fmtDur((Date.now() - toTs(sl.date, sl.time)) / 60000)}` : wake ? `Despierto desde las ${esc(wake.e.endTime)}` : 'Inicia el cronómetro'}</small></div>
+        </button>
+        ${sl ? `<div class="quick-box sleep-how"><div class="tiny muted bold">¿Cómo se ha dormido? (opcional)</div><div class="row-wrap">${SLEEP_HOW.map(([k, l]) => `<button class="chip ${sl.how === k ? 'on' : ''}" data-how="${k}">${l}</button>`).join('')}</div></div>` : ''}
+        <div class="quick-box bottle-box">
+          <div class="row-between"><div class="row"><span class="qi">🍼</span><div><b>Biberón</b><div class="tiny muted">${this.ago(e => e.category === 'bottle')}</div></div></div>
+            <div class="seg" style="width:170px"><button data-qtype="LM" class="${type === 'LM' ? 'on' : ''}">Materna</button><button data-qtype="LA" class="${type === 'LA' ? 'on' : ''}">Fórmula</button></div></div>
+          <div class="row" style="margin-top:8px">
+            <div class="stepper"><button data-step="-5" aria-label="5 ml menos">−</button><label><input id="q-ml" inputmode="numeric" maxlength="3" value="${ml}" aria-label="Mililitros"><span>ml</span></label><button data-step="5" aria-label="5 ml más">+</button></div>
+            <button class="btn btn-bottle" id="q-bottle">Apuntar</button>
+          </div>
+          <div class="tiny muted" style="margin-top:6px">${def.raw ? `Media por toma de ${def.label}: ${def.raw} ml. ` : ''}Toca el número para escribirlo.</div>
+        </div>
+        <div class="qa-grid">
+          ${qa('pipi', '💧', 'Pipí', this.ago(e => e.category === 'diaper' && e.diaperType !== 'caca'))}
+          ${qa('caca', '💩', 'Caca', this.ago(e => e.category === 'diaper' && e.diaperType === 'caca'))}
+          ${qa('ambos', '💧💩', 'Ambos', 'pipí y caca')}
+        </div>
+        ${br ? `<div style="margin-top:8px">${Timers.breastHtml(br)}</div>` : `<div class="grid2" style="margin-top:8px">
+          <button class="qa qa-breast" data-t="brI"><span>🤱</span>Pecho izquierdo<small>▶ ${this.ago(e => e.category === 'breast' && e.side !== 'D')}</small></button>
+          <button class="qa qa-breast" data-t="brD"><span>🤱</span>Pecho derecho<small>▶ ${this.ago(e => e.category === 'breast' && e.side !== 'I')}</small></button></div>`}
+        ${pending.length ? `<div class="med-pending" style="margin:8px 0 0">${pending.map(m => `<div class="row-between"><span>💊 <b>${esc(m.name)}</b>${m.dose ? ' · ' + esc(m.dose) : ''} <span class="tiny muted">(${m.done}/${m.perDay} hoy)</span></span><button class="btn btn-sm btn-primary" data-give="${esc(m.id)}">Dar ahora</button></div>`).join('')}</div>` : ''}
+      </div>
+      <div class="card">
+        <h3 class="card-title">📝 Con más detalle</h3>
+        <div class="qa-grid qa-small">
+          ${qa('sleep', '😴', 'Sueño pasado')}${qa('bottle', '🍼', 'Biberón')}${qa('breast', '🤱', 'Pecho')}
+          ${qa('pump', '🧴', 'Extracción')}${qa('bath', '🛁', 'Baño')}${qa('med', '💊', 'Medicina')}
+          ${qa('weight', '⚖️', 'Peso')}${qa('height', '📏', 'Medidas')}
+        </div>
+      </div>
+      <div class="card">
+        <div class="row-between"><h3 class="card-title">🕘 Lo último apuntado</h3><span class="tiny muted">toca para corregir</span></div>
+        <div class="timeline">${recent.map(e => this.itemHtml(e, true)).join('') || '<div class="empty">Aún no hay nada.</div>'}</div>
+      </div>`;
+
+    const cp = $('#copy-now', el); if (cp) cp.onclick = async () => { await Settings.exportAll(); this.render(); };
+    $$('[data-qa]', el).forEach(b => b.onclick = () => this.quick(b.dataset.qa));
+    $$('[data-entry]', el).forEach(b => b.onclick = () => EntryForm.open(b.dataset.entry));
+    $$('[data-give]', el).forEach(b => b.onclick = () => Health.give(b.dataset.give));
+    $$('[data-how]', el).forEach(b => b.onclick = () => Ctl.edit(sl.id, { how: sl.how === b.dataset.how ? '' : b.dataset.how }));
+    $$('[data-qtype]', el).forEach(b => b.onclick = () => { this.qType = b.dataset.qtype; this.render(); });
+    const q = $('#q-ml', el);
+    q.onfocus = () => q.select();
+    q.oninput = () => { q.value = q.value.replace(/\D/g, ''); this.qMl = Number(q.value) || 0; };
+    $$('[data-step]', el).forEach(b => b.onclick = () => { this.qMl = Math.min(400, Math.max(5, (Number(q.value) || 0) + Number(b.dataset.step))); q.value = this.qMl; });
+    $('#q-bottle', el).onclick = () => this.quickBottle(Number(q.value), type);
+    Timers.bind(el);
+    this.bindTime(el);
+    el.scrollTop = keep;
+  },
+
+  quickBottle(ml, type) {
+    if (!(ml > 0 && ml <= 400)) { toast('Escribe los ml, entre 1 y 400', { tone: 'warn' }); return; }
+    const lm = type === 'LM' ? ml : 0;
+    const bank = lm && Bank.stock().fridge ? Bank.allocate(lm) : [];
+    this.qMl = null;
+    Ctl.add({ date: this.date(), time: this.effectiveTime(), category: 'bottle', bottleType: type, mlLM: lm, mlLA: lm ? 0 : ml, ml, bank });
+  },
+
+  /** Una fila de registro, igual en «Lo último» y en la lista del día */
+  itemHtml(e, withDay) {
+    const d = describe(e);
+    const day = withDay && e.date !== isoDate() ? relDayLabel(e.date) + ' ·' : '';
+    const sub = [day, d.sub, e.note, e.by && e.by !== 'importado' ? '· ' + e.by : ''].filter(Boolean).join(' ');
+    return `<button class="tl-item" data-entry="${esc(e.id)}">
+      <div class="tl-time">${esc(e.time)}</div>
+      <div class="tl-icon" style="background:color-mix(in srgb, ${d.color} 16%, transparent)">${d.icon}</div>
+      <div class="tl-main"><div class="tl-title">${esc(d.title)}</div>${sub ? `<div class="tl-sub">${esc(sub)}</div>` : ''}</div>
+    </button>`;
+  },
+
+  /* ----- Cuándo: "ahora" automático, o un día y una hora elegidos a mano ----- */
+  manual: null, // { time, date, setAt }
+
   effectiveTime() {
-    if (this.manual && this.manual.date === App.selDate && Date.now() - this.manual.setAt < 20 * 60000) return this.manual.time;
+    if (this.manual && this.manual.date === this.date() && Date.now() - this.manual.setAt < 20 * 60000) return this.manual.time;
     this.manual = null;
-    return App.selDate === isoDate() ? nowHHMM() : '12:00';
+    return this.date() === isoDate() ? nowHHMM() : '12:00';
   },
   defaultTime() { return this.effectiveTime(); },
 
   timeHtml() {
-    const t = this.effectiveTime();
-    const isManual = !!this.manual || App.selDate !== isoDate();
+    const t = this.effectiveTime(), today = this.date() === isoDate();
+    const isManual = !!this.manual || !today;
     return `<div class="timebox ${isManual ? 'manual' : ''}">
-      <div class="row">
-        <span class="bold">⏰ Hora</span>
-        <input class="input time-input" type="time" id="reg-time" value="${t}">
-        <button class="btn btn-sm" id="reg-now" ${App.selDate === isoDate() ? '' : 'disabled'}>Ahora</button>
+      <div class="row-between"><span class="bold">⏰ ¿Cuándo?</span>
+        <label class="day-pick">${esc(relDayLabel(this.date()))} ▾<input type="date" id="reg-day" max="${isoDate()}" value="${this.date()}" aria-label="Día en el que se apunta"></label></div>
+      <div class="row" style="margin-top:6px">
+        <input class="input time-input" type="time" id="reg-time" value="${t}" aria-label="Hora">
+        <button class="btn btn-sm" id="reg-now">Ahora</button>
       </div>
-      <div class="ago-row">
-        <span class="tiny muted">Hace</span>
-        ${[5, 10, 15, 30, 60].map(m => `<button class="chip chip-sm" data-ago="${m}">${m < 60 ? m + "'" : '1 h'}</button>`).join('')}
-      </div>
-      <div class="tiny ${isManual ? 'warn-text' : 'muted'}" id="reg-time-hint">${isManual ? 'Hora elegida a mano: se usa para todo lo que apuntes ahora' : 'Hora actual (se actualiza sola)'}</div>
+      <div class="ago-row"><span class="tiny muted">Hace</span>
+        ${[5, 10, 15, 30, 60].map(m => `<button class="chip chip-sm" data-ago="${m}">${m < 60 ? m + "'" : '1 h'}</button>`).join('')}</div>
+      <div class="tiny ${isManual ? 'warn-text' : 'muted'}">${!today ? `Ojo: se apunta en ${esc(relDayLabel(this.date()))}. «Ahora» vuelve a hoy` : isManual ? 'Hora elegida a mano: vale para todo lo que apuntes ahora' : 'Hora actual (se actualiza sola)'}</div>
     </div>`;
   },
 
@@ -283,30 +332,34 @@ const RegistroView = {
     if (!input) return;
     input.onchange = () => {
       if (!input.value) return;
-      this.manual = { time: input.value, date: App.selDate, setAt: Date.now() };
+      this.manual = { time: input.value, date: this.date(), setAt: Date.now() };
       this.refreshTime();
     };
-    $('#reg-now', el).onclick = () => { this.manual = null; this.refreshTime(); };
+    $('#reg-day', el).onchange = ev => {
+      if (!saneDate(ev.target.value, App.child.birthDate, isoDate())) return;
+      this.setDay(ev.target.value);
+    };
+    $('#reg-now', el).onclick = () => { this.manual = null; this.entryDate = null; this.refreshTime(); };
     $$('[data-ago]', el).forEach(b => b.onclick = () => {
-      const d = new Date(Date.now() - Number(b.dataset.ago) * 60000);
-      const date = isoDate(d);
-      const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      this.manual = { time, date, setAt: Date.now() };
-      if (date !== App.selDate) App.setDate(date); else this.refreshTime();
+      const d = new Date(Date.now() - Number(b.dataset.ago) * 60000), date = isoDate(d);
+      this.entryDate = date === isoDate() ? null : date;
+      this.manual = { time: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`, date, setAt: Date.now() };
+      this.refreshTime();
     });
   },
+  setDay(iso) { this.entryDate = iso === isoDate() ? null : iso; this.manual = null; this.refreshTime(); },
 
   refreshTime() {
-    const box = $('.timebox');
+    const el = this.slot(), box = el && $('.timebox', el);
     if (!box) return;
     const tmp = document.createElement('div');
     tmp.innerHTML = this.timeHtml();
     box.replaceWith(tmp.firstElementChild);
-    this.bindTime($('#view-registro'));
+    this.bindTime(el);
   },
 
   quick(kind) {
-    const date = App.selDate, time = this.effectiveTime();
+    const date = this.date(), time = this.effectiveTime();
     if (kind === 'pipi' || kind === 'caca') {
       Ctl.add({ date, time, category: 'diaper', diaperType: kind, value: 1 });
     } else if (kind === 'ambos') {
@@ -369,7 +422,6 @@ const RegistroView = {
       <button class="btn btn-sm btn-primary" data-give="${esc(m.id)}">Dar ahora</button></div>`).join('')}</div>` : '';
     return `
       <h3 class="card-title">Ahora mismo</h3>
-      ${medsHtml}
       <div class="now-grid">
         <div class="now-card feed">${feedHtml}</div>
         ${sleepCard}
@@ -396,7 +448,7 @@ const RegistroView = {
       <div class="stat"><div class="k">🧴 Extracción</div><div class="v">${s.pumpMl} ml</div><div class="s">${s.pumpN} sesiones</div></div>
       <div class="stat"><div class="k">🤱 Pecho</div><div class="v">${s.breastN}</div><div class="s">${s.breastMin} min</div></div>
       <div class="stat"><div class="k">⚖️ Peso</div><div class="v">${w ? fmtKg(w.weightKg) : '—'}</div><div class="s">${w ? esc(LOC_LABELS[w.weightLocation] || '') : 'sin pesaje'}</div></div>
-      <div class="stat"><div class="k">😴 Sueño</div><div class="v">${s.sleepMin ? fmtDur(s.sleepMin) : '—'}</div><div class="s">${s.sleepN ? s.sleepN + ' sueños' : 'sin registros'}</div></div>
+      <div class="stat"><div class="k">😴 Sueño</div><div class="v">${s.sleepMin ? fmtDur(s.sleepMin) : '—'}</div><div class="s">${s.sleepMin ? `${s.sleepN} siesta${s.sleepN === 1 ? '' : 's'}` : 'sin registros'}</div></div>
       <div class="stat"><div class="k">📏 Medidas</div><div class="v">${h && h.heightCm ? fmtNum(h.heightCm, 1) + ' cm' : '—'}</div><div class="s">${h && h.headCm ? 'Cabeza ' + fmtNum(h.headCm, 1) + ' cm' : h ? esc(LOC_LABELS[h.heightLocation] || '') : 'sin medida'}</div></div>
       <div class="stat"><div class="k">🛁 Baño</div><div class="v">${s.baths ? 'Sí' : '—'}</div><div class="s">${s.baths > 1 ? s.baths + ' baños' : ''}</div></div>
       <div class="stat"><div class="k">💊 Medicinas</div><div class="v">${s.meds || '—'}</div><div class="s">${s.meds ? 'tomas registradas' : ''}</div></div>
@@ -417,38 +469,26 @@ const RegistroView = {
       g.items.filter(e => e.date === iso).forEach(e => blocks.push({ ts: toTs(e.date, e.time), e }));
     });
     blocks.sort((a, b) => b.ts - a.ts);
-    const item = e => {
-      const d = describe(e);
-      const sub = [d.sub, e.note, e.by && e.by !== 'importado' ? '· ' + e.by : ''].filter(Boolean).join(' ');
-      return `<button class="tl-item" data-entry="${esc(e.id)}">
-        <div class="tl-time">${esc(e.time)}</div>
-        <div class="tl-icon" style="background:color-mix(in srgb, ${d.color} 16%, transparent)">${d.icon}</div>
-        <div class="tl-main"><div class="tl-title">${esc(d.title)}</div>${sub ? `<div class="tl-sub">${esc(sub)}</div>` : ''}</div>
-      </button>`;
-    };
+    const item = e => this.itemHtml(e);
     return `<div class="timeline">${blocks.map(b => {
       if (b.e) return item(b.e);
       const g = b.feed;
       const label = [g.ml ? `${g.ml} ml` : '', g.breast ? `pecho${g.breastMin ? ' ' + g.breastMin + 'm' : ''}` : ''].filter(Boolean).join(' + ');
       return `<div class="feed-group">
         <div class="feed-head"><span>Toma ${esc(g.time)} · ${esc(label)}</span>${g.gapPrev != null ? `<span class="gap-chip">⏱ ${fmtDur(g.gapPrev)} desde la anterior</span>` : ''}</div>
-        ${g.items.slice().sort((a, b) => (a.time < b.time ? 1 : -1)).map(item).join('')}
+        ${g.items.slice().sort((a, b) => (toTs(a.date, a.time) < toTs(b.date, b.time) ? 1 : -1)).map(item).join('')}
       </div>`;
     }).join('')}</div>`;
   },
 
-  /** Refresca solo la tarjeta "Ahora" (para el contador en vivo) */
+  /** Cada 30 s: contadores al día, sin molestar si se está escribiendo */
   tick() {
-    if (App.view !== 'registro') return;
-    const input = $('#reg-time');
-    if (input && document.activeElement !== input && input.value !== this.effectiveTime()) this.refreshTime();
-    const tc = $('#timers-card');
-    if (tc) { tc.innerHTML = Timers.html(); Timers.bind(tc); }
-    const el = $('#now-card');
-    if (!el) return;
-    const entries = Ctl.all();
-    el.innerHTML = this.nowHtml(entries, computeFeeds(entries));
-    this.bindNow(el);
+    if (!App.child || $('#sheet').classList.contains('open')) return;
+    if (App.today !== isoDate()) { // ha pasado la medianoche con la app abierta
+      if (App.selDate === App.today) App.selDate = isoDate();
+      App.today = isoDate();
+    }
+    if (App.view === 'registro' || App.view === 'dia') App.softRender();
   }
 };
 
@@ -457,13 +497,14 @@ const EntryForm = {
   open(id, category) {
     const e = id ? Ctl.all().find(x => x.id === id) : null;
     const cat = e ? e.category : category;
-    const v = e || { date: App.selDate, time: RegistroView.defaultTime(), note: '', ...this.defaults(cat) };
+    const v = e || { date: RegistroView.date(), time: RegistroView.defaultTime(), note: '', ...this.defaults(cat) };
     this.cat = cat;
     this.state = {
       bottleType: v.bottleType || 'LM', side: v.side || 'I',
       loc: v.weightLocation || v.heightLocation || (cat === 'height' ? 'centro_salud' : 'farmacia'),
       cloth: v.weightClothing || 'desnudo', bathType: v.bathType || 'completo', diaperType: v.diaperType || 'pipi',
-      storage: v.storage || (e ? 'uso' : this.lastStorage()), editing: e
+      storage: v.storage || (e ? 'uso' : this.lastStorage()), editing: e,
+      how: v.how || '', where: v.where || '', kind: v.sleepKind || ''
     };
     const c = CATS[cat];
     Sheet.open(`
@@ -496,10 +537,11 @@ const EntryForm = {
   defaults(cat) {
     if (cat === 'bottle') {
       const last = Ctl.all().filter(e => e.category === 'bottle').pop();
-      return { bottleType: last ? last.bottleType : 'LM' };
+      const type = last ? last.bottleType : 'LM';
+      return { bottleType: type, ml: type === 'MIX' ? '' : RegistroView.defaultMl().ml };
     }
     if (cat === 'breast') return { minutes: 15 };
-    if (cat === 'sleep') return { endDate: App.selDate, endTime: '' };
+    if (cat === 'sleep') return { endDate: RegistroView.date(), endTime: '' };
     return {};
   },
   lastStorage() {
@@ -510,6 +552,10 @@ const EntryForm = {
   seg(name, options, current) {
     return `<div class="seg" data-seg="${name}">${options.map(([val, label, small]) =>
       `<button type="button" data-val="${esc(val)}" class="${val === current ? 'on' : ''}">${label}${small ? `<small>${small}</small>` : ''}</button>`).join('')}</div>`;
+  },
+  /** Botones de los que se puede elegir uno o ninguno */
+  toggles(name, options) {
+    return `<div class="row-wrap" data-tog="${name}">${options.map(([k, l]) => `<button type="button" class="chip ${this.state[name] === k ? 'on' : ''}" data-k="${k}">${l}</button>`).join('')}</div>`;
   },
   mlChips(target, values) {
     return `<div class="row-wrap" style="margin-top:6px">${values.map(v => `<button type="button" class="chip" data-add="${target}" data-v="${v}">+${v}</button>`).join('')}<button type="button" class="chip" data-clear="${target}">C</button></div>`;
@@ -553,7 +599,10 @@ const EntryForm = {
           <div id="sleep-end" class="grid2 ${v.running ? 'hidden' : ''}">
             <div><label class="lbl">Se despertó (fecha)</label><input class="input" type="date" id="f-enddate" value="${esc(v.endDate || v.date)}"></div>
             <div><label class="lbl">Hora</label><input class="input" type="time" id="f-endtime" value="${esc(v.endTime || '')}"></div>
-          </div>`;
+          </div>
+          <label class="lbl">Tipo</label>${this.seg('kind', [['', 'Automático'], ['siesta', '😴 Siesta'], ['noche', '🌙 Noche']], st.kind)}
+          <label class="lbl">Cómo se durmió (opcional)</label>${this.toggles('how', SLEEP_HOW)}
+          <label class="lbl">Dónde (opcional)</label>${this.toggles('where', SLEEP_WHERE)}`;
       case 'med': {
         const meds = Health.meds().filter(m => m.active !== false);
         const cur = v.medId || (meds[0] && meds[0].id) || '_otro';
@@ -564,7 +613,7 @@ const EntryForm = {
             <label class="lbl">Nombre</label><input class="input" id="f-medname" value="${esc(v.medId ? '' : v.medName || '')}" placeholder="Ej. Paracetamol">
           </div>
           <label class="lbl">Dosis (opcional)</label><input class="input" id="f-dose" value="${esc(v.dose || '')}" placeholder="Ej. 1 gota, 2,5 ml">
-          <p class="tiny muted">Las medicinas diarias (vitamina D...) se configuran en 🩺 Salud y salen como recordatorio en «Ahora mismo».</p>`;
+          <p class="tiny muted">Las medicinas diarias (vitamina D...) se configuran en 🩺 Salud y salen como recordatorio en «Apuntar».</p>`;
       }
       case 'weight':
         return `<label class="lbl">Lugar</label>
@@ -613,6 +662,11 @@ const EntryForm = {
         }
       });
     });
+    $$('[data-tog]', body).forEach(g => $$('button', g).forEach(b => b.onclick = () => {
+      const n = g.dataset.tog;
+      this.state[n] = this.state[n] === b.dataset.k ? '' : b.dataset.k;
+      $$('button', g).forEach(x => x.classList.toggle('on', x.dataset.k === this.state[n]));
+    }));
     const run = $('#f-running', body), end = $('#sleep-end', body);
     if (run && end) run.onchange = () => {
       end.classList.toggle('hidden', run.checked);
@@ -656,13 +710,14 @@ const EntryForm = {
         return { ml, storage: st.storage };
       }
       case 'sleep': {
-        if ($('#f-running', body).checked) return { running: true, endDate: '', endTime: '', minutes: 0 };
+        const extra = { how: st.how, where: st.where, sleepKind: st.kind };
+        if ($('#f-running', body).checked) return { running: true, endDate: '', endTime: '', minutes: 0, ...extra };
         const endDate = $('#f-enddate', body).value, endTime = $('#f-endtime', body).value;
         if (!endDate || !endTime) throw new Error('Indica cuándo se despertó (o marca «sigue durmiendo»)');
         const start = toTs($('#f-date', body).value, $('#f-time', body).value), end = toTs(endDate, endTime);
         if (end <= start) throw new Error('La hora de despertar debe ser posterior al inicio');
         if (end - start > 16 * 3600000) throw new Error('¿Más de 16 horas seguidas? Revisa las fechas');
-        return { running: false, endDate, endTime, minutes: Math.round((end - start) / 60000) };
+        return { running: false, endDate, endTime, minutes: Math.round((end - start) / 60000), ...extra };
       }
       case 'med': {
         const id = $('#f-med', body).value;
@@ -710,6 +765,10 @@ const EntryForm = {
     } else {
       Ctl.add({ ...common, category: this.cat, ...fields });
     }
+    if (this.cat === 'sleep') {
+      const clash = Sueno.overlap(existing && existing.id, common, fields);
+      if (clash) toast(`Ojo: se solapa con otro sueño (${clash.time} → ${clash.endTime || '…'})`, { tone: 'warn', ms: 6000 });
+    }
   }
 };
 
@@ -739,7 +798,7 @@ const CalendarView = {
         <span class="n">${d}</span>
         ${has ? `<span class="m">${s.feeds ? `<span class="fb">🍼<b>${s.feeds}</b></span>` : ''}${s.ml ? `<span class="fb">${s.ml}</span>` : ''}</span>
         <span class="m">${s.pipi ? `<span class="pb">💧<b>${s.pipi}</b></span>` : ''}${s.caca ? `<span class="cb">💩<b>${s.caca}</b></span>` : ''}</span>
-        <span class="m">${w ? `<span class="wb">⚖️${Number(w.weightKg).toFixed(2)}</span>` : ''}${s.heights.length ? '📏' : ''}${s.baths ? '🛁' : ''}</span>` : ''}
+        <span class="m">${w ? `<span class="wb">⚖️${Number(w.weightKg).toFixed(2)}</span>` : ''}${s.heights.length ? '📏' : ''}${s.baths ? '🛁' : ''}</span>${s.sleepMin >= 30 ? `<span class="m"><span class="sb">😴<b>${Math.round(s.sleepMin / 60)}h</b></span></span>` : ''}` : ''}
       </button>`;
     }
     this._tot = tot;
@@ -754,69 +813,34 @@ const CalendarView = {
         <div class="cal-head"><div>L</div><div>M</div><div>X</div><div>J</div><div>V</div><div>S</div><div>D</div></div>
         <div class="cal-grid">${cells}</div>
         <div class="row-wrap mt tiny muted">
-          <span class="fb">🍼 tomas · ml</span><span class="pb">💧 pipí</span><span class="cb">💩 caca</span><span class="wb">⚖️ peso</span><span>📏 altura</span><span>🛁 baño</span>
-          ${compact ? '<span class="grow"></span><span>Toca un día para verlo y anotar en él</span>' : ''}
+          <span class="fb">🍼 tomas · ml</span><span class="pb">💧 pipí</span><span class="cb">💩 caca</span><span class="wb">⚖️ peso</span><span>📏 altura</span><span>🛁 baño</span><span class="sb">😴 sueño</span>
+          ${compact ? '<span>Toca un día para verlo</span>' : ''}
         </div>
       </div>`;
   },
 
-  /** compact = calendario dentro de Registro (PC): tocar un día solo cambia la fecha */
-  bind(el, compact) {
+  /** Tocar un día cambia la fecha; el calendario sigue abierto */
+  bind(el, onPick) {
     $$('[data-m]', el).forEach(b => b.onclick = () => {
       const [y, m] = this.month.split('-').map(Number);
       const d = new Date(y, m - 1 + Number(b.dataset.m), 1);
       this.month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       App.render();
     });
-    $$('[data-day]', el).forEach(b => b.onclick = () => {
-      App.setDate(b.dataset.day);
-      if (!compact) App.show('registro');
-    });
-  },
-
-  render() {
-    const el = $('#view-calendario');
-    const entries = Ctl.all();
-    const feeds = computeFeeds(entries);
-    const card = this.cardHtml(this.month, entries, feeds, false);
-    const t = this._tot;
-    el.innerHTML = `<div class="cal-page">${card}
-      <div>
-        <div class="card">
-          <h3 class="card-title">Este mes</h3>
-          <div class="stats">
-            <div class="stat"><div class="k">Días con registros</div><div class="v">${t.days}</div></div>
-            <div class="stat"><div class="k">Tomas / día</div><div class="v">${t.days ? fmtNum(t.feeds / t.days, 1) : '—'}</div></div>
-            <div class="stat"><div class="k">ml biberón / día</div><div class="v">${t.days ? Math.round(t.ml / t.days) : '—'}</div></div>
-            <div class="stat"><div class="k">Pañales / día</div><div class="v">${t.days ? fmtNum((t.pipi + t.caca) / t.days, 1) : '—'}</div></div>
-          </div>
-        </div>
-        <button class="btn btn-block" id="cal-today">Ir a hoy</button>
-      </div></div>`;
-    this.bind(el, false);
-    $('#cal-today', el).onclick = () => { App.setDate(isoDate()); App.show('registro'); };
+    $$('[data-day]', el).forEach(b => b.onclick = () => { if (onPick) onPick(); App.setDate(b.dataset.day); });
   }
 };
+
 /* ---------------- Cronómetros: sueño y toma de pecho ----------------
    Un cronómetro es un registro con running:true. Como se guarda y sincroniza
    igual que el resto, si uno lo inicia en su móvil el otro puede pararlo. */
 const Timers = {
   running(cat) { return Ctl.all().find(e => e.category === cat && e.running); },
 
-  html() {
-    const sl = this.running('sleep'), br = this.running('breast');
-    const since = e => fmtDur((Date.now() - toTs(e.date, e.time)) / 60000);
-    const sleepHtml = sl
-      ? `<div class="timer on sleep"><div><b>😴 Durmiendo</b> desde ${esc(sl.time)} · <b>${since(sl)}</b></div>
-          <button class="btn btn-sm btn-primary" data-t="wake">⏰ Se ha despertado</button></div>`
-      : `<button class="btn timer-btn" data-t="sleep">😴 Empieza a dormir</button>`;
-    const used = br ? (br.sidesUsed || [br.side]) : [];
-    const brHtml = br
-      ? `<div class="timer on breast"><div><b>🤱 Pecho ${br.side === 'I' ? 'izquierdo' : 'derecho'}</b> desde ${esc(br.time)} · <b>${since(br)}</b>${used.length > 1 ? ' · usados los dos' : ''}</div>
-          <div class="row"><button class="btn btn-sm" data-t="switch">↔ Cambiar a ${br.side === 'I' ? 'derecho' : 'izquierdo'}</button><button class="btn btn-sm btn-primary" data-t="stopbr">⏹ Terminar</button></div></div>`
-      : `<div class="row"><button class="btn timer-btn grow" data-t="brI">🤱 ▶ Pecho izq.</button><button class="btn timer-btn grow" data-t="brD">🤱 ▶ Pecho dcho.</button></div>`;
-    return `<h3 class="card-title">Cronómetros</h3><div class="timers">${sleepHtml}${brHtml}</div>
-      <p class="tiny muted" style="margin:6px 2px 0">Empiezan a la hora del registro (puedes poner «hace 10'» antes de pulsar).</p>`;
+  breastHtml(br) {
+    const used = br.sidesUsed || [br.side];
+    return `<div class="timer on breast"><div><b>🤱 Pecho ${br.side === 'I' ? 'izquierdo' : 'derecho'}</b> desde ${esc(br.time)} · <b>${fmtDur((Date.now() - toTs(br.date, br.time)) / 60000)}</b>${used.length > 1 ? ' · usados los dos' : ''}</div>
+      <div class="row"><button class="btn btn-sm" data-t="switch">↔ Cambiar a ${br.side === 'I' ? 'derecho' : 'izquierdo'}</button><button class="btn btn-sm btn-primary" data-t="stopbr">⏹ Terminar</button></div></div>`;
   },
 
   bind(el) {
@@ -824,15 +848,21 @@ const Timers = {
   },
 
   action(t) {
-    const date = App.selDate, time = RegistroView.effectiveTime();
+    const date = RegistroView.date(), time = RegistroView.effectiveTime(), at = toTs(date, time);
     if (t === 'sleep') {
+      const clash = Ctl.all().find(x => x.category === 'sleep' && !x.running && toTs(x.date, x.time) <= at && sleepEnd(x) > at);
+      if (clash) { toast(`A esa hora ya hay un sueño apuntado (${clash.time} → ${clash.endTime})`, { tone: 'warn' }); return; }
       const e = Ctl.add({ date, time, category: 'sleep', running: true, endDate: '', endTime: '' }, { silent: true });
       toast(`😴 Durmiendo desde ${time}`, { actions: [{ label: 'Cambiar hora', fn: () => EntryForm.open(e.id) }] });
     } else if (t === 'wake') {
-      const e = this.running('sleep');
-      const end = Date.now(), start = toTs(e.date, e.time);
-      Ctl.edit(e.id, { running: false, endDate: isoDate(), endTime: nowHHMM(), minutes: Math.max(1, Math.round((end - start) / 60000)) });
-      toast(`😴 Ha dormido ${fmtDur((end - start) / 60000)}`, { actions: [{ label: 'Corregir', fn: () => EntryForm.open(e.id) }] });
+      // Si los dos iniciaron el cronómetro, vale el primero y se quitan los repetidos
+      const runs = Ctl.all().filter(x => x.category === 'sleep' && x.running).sort((a, b) => toTs(a.date, a.time) - toTs(b.date, b.time));
+      const e = runs[0];
+      const end = at, start = toTs(e.date, e.time);
+      if (end <= start) { toast(`Se durmió a las ${e.time}: elige una hora posterior`, { tone: 'warn' }); return; }
+      runs.slice(1).forEach(x => Ctl.remove(x.id, true));
+      Ctl.edit(e.id, { running: false, endDate: date, endTime: time, minutes: Math.round((end - start) / 60000) });
+      toast(`${runs.length > 1 ? 'Había dos cronómetros y los he juntado. ' : ''}😴 Ha dormido ${fmtDur((end - start) / 60000)}`, { actions: [{ label: 'Corregir', fn: () => EntryForm.open(e.id) }] });
     } else if (t === 'brI' || t === 'brD') {
       const side = t === 'brI' ? 'I' : 'D';
       const e = Ctl.add({ date, time, category: 'breast', running: true, side, sidesUsed: [side], minutes: 0 }, { silent: true });
@@ -845,7 +875,7 @@ const Timers = {
     } else if (t === 'stopbr') {
       const e = this.running('breast');
       const used = e.sidesUsed || [e.side];
-      const min = Math.max(1, Math.round((Date.now() - toTs(e.date, e.time)) / 60000));
+      const min = Math.max(1, Math.round((Math.max(at, toTs(e.date, e.time)) - toTs(e.date, e.time)) / 60000));
       Ctl.edit(e.id, { running: false, minutes: min, side: used.length > 1 ? 'I+D' : e.side });
       toast(`🤱 Toma de pecho: ${min} min`, { actions: [{ label: 'Corregir', fn: () => EntryForm.open(e.id) }] });
     }

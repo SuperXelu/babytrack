@@ -220,7 +220,7 @@ const Perm = {
         $('#pc-x', body).onclick = () => Sheet.close();
         $('#pc-ok', body).onclick = () => {
           const end = $('#pc-end', body).value;
-          if (!end || end < p.birthDate) { toast('Fecha final no válida', { tone: 'warn' }); return; }
+          if (!saneDate(end, p.birthDate, addDays(p.birthDate, 366 * 6))) { toast('Fecha final no válida', { tone: 'warn' }); return; }
           this.setMeta(d => { d.padreName = $('#pc-p', body).value.trim() || 'Papá'; d.madreName = $('#pc-m', body).value.trim() || 'Mamá'; d.endDate = end; });
           Sheet.close();
         };

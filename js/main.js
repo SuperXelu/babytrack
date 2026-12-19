@@ -4,15 +4,17 @@
 'use strict';
 
 const LS = {
-  cfg: 'bt_cfg',           // { mode, owner, repo, user, box }
-  tok: 'bt_tok',           // { t, exp } token recordado (opcional)
-  child: 'bt_child',
-  theme: 'bt_theme'
+  cfg: APP.id + '_cfg',           // { mode, owner, repo, user, box }
+  tok: APP.id + '_tok',           // { t, exp } token recordado (opcional)
+  child: APP.id + '_child',
+  theme: APP.id + '_theme',
+  copy: APP.id + '_ultima_copia'
 };
 
 const App = {
   view: 'registro',
   selDate: isoDate(),
+  today: isoDate(),
   childId: null,
   child: null,
   cfg: null,
@@ -20,9 +22,9 @@ const App = {
   /* ---------------- Arranque ---------------- */
   async boot() {
     Theme.init();
-    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-      navigator.serviceWorker.register('sw.js').catch(() => {});
-    }
+    try {
+      if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    } catch (_) { /* sin modo sin conexión */ }
     $('#sheet .sheet-backdrop').onclick = () => { if (!Sheet.modal) Sheet.close(); };
     $$('.bottomnav button[data-view], .topnav button').forEach(b => b.onclick = () => this.show(b.dataset.view));
     $('#nav-more').onclick = () => Sheet.open(`
@@ -36,12 +38,13 @@ const App = {
     let wasDesk = this.isDesktop();
     window.addEventListener('resize', () => {
       clearTimeout(this._rz);
-      this._rz = setTimeout(() => { const d = this.isDesktop(); if (d !== wasDesk) { wasDesk = d; this.render(); } else if (this.view === 'graficas') this.render(); }, 250);
+      this._rz = setTimeout(() => { const d = this.isDesktop(); if (d !== wasDesk) { wasDesk = d; this.show(this.view); } else if (this.view === 'graficas') this.render(); }, 250);
     });
     $('#child-btn').onclick = () => Children.picker();
     $('#settings-btn').onclick = () => Settings.open();
     $('#sync-pill').onclick = () => { Store.syncAll(); Settings.open(); };
     setInterval(() => RegistroView.tick(), 30000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') RegistroView.tick(); });
 
     const m = location.hash.match(/#setup=([\w-]+)/);
     if (m) return Gate.join(m[1]);
@@ -60,7 +63,7 @@ const App = {
     Store.init(params);
     if (!this._listening) {
       this._listening = true;
-      Store.on('change', () => { this.refreshChild(); this.render(); });
+      Store.on('change', () => { this.refreshChild(); this.softRender(); });
       Store.on('status', () => this.renderSync());
     }
     $('#gate').classList.add('hidden');
@@ -72,6 +75,8 @@ const App = {
     if (!kids.length) { this.render(); return Children.form(null, true); }
     const saved = localStorage.getItem(LS.child);
     await this.openChild(kids.some(k => k.id === saved) ? saved : kids[0].id);
+    // Al pasar de «solo este móvil» a compartida se suben los datos de todos los niños
+    if (params.openAll) for (const k of kids) for (const t of ['control', 'permisos', 'regalos', 'salud']) Store.open(`ninos/${k.id}/${t}.json`, t);
     Store.syncAll();
   },
 
@@ -81,7 +86,8 @@ const App = {
     this.refreshChild();
     const docs = [[Ctl.path(), 'control'], [Perm.path(), 'permisos'], [Gifts.path(), 'regalos'], [Health.path(), 'salud']];
     for (const [p, t] of docs) Store.open(p, t);
-    this.render();
+    RegistroView.entryDate = null; RegistroView.qMl = null;
+    this.show(this.view);
     await Promise.all(docs.map(([p, t]) => Store.ensureLoaded(p, t)));
     Perm.ensureMeta();
     // Mantiene el "project" del histórico al día (compatibilidad con el formato antiguo)
@@ -100,6 +106,8 @@ const App = {
   /* ---------------- Navegación ---------------- */
   isDesktop() { return window.matchMedia('(min-width: 1024px)').matches; },
   show(view) {
+    if (view === 'registro' && this.isDesktop()) view = 'dia'; // en PC, «Apuntar» va al lado de «El día»
+    if (!this.isDesktop()) { const s = $('#apuntar-slot'); if (s) s.remove(); } else $('#view-registro').innerHTML = '';
     this.view = view;
     $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + view));
     $$('.bottomnav button, .topnav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -117,16 +125,26 @@ const App = {
     this.render();
   },
 
+  /** Repinta sin molestar: si se está escribiendo en la pantalla, espera a que se termine */
+  softRender() {
+    const a = document.activeElement;
+    if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.closest('main')) {
+      if (!this._wait) { this._wait = true; a.addEventListener('blur', () => { this._wait = false; setTimeout(() => this.softRender(), 250); }, { once: true }); }
+      return;
+    }
+    this.render();
+  },
+
   render() {
     this.renderHeader();
     if (!this.child || !Store.get(Ctl.path())) return;
-    const views = { registro: RegistroView, calendario: CalendarView, graficas: ChartsView, salud: SaludView, leche: LecheView, permisos: Perm, regalos: Gifts };
+    const views = { registro: RegistroView, dia: DiaView, graficas: ChartsView, salud: SaludView, leche: LecheView, permisos: Perm, regalos: Gifts };
     try { views[this.view].render(); } catch (e) { console.error(e); toast('Error al pintar: ' + e.message, { tone: 'err' }); }
   },
 
   renderHeader() {
     const c = this.child;
-    $('#child-name').textContent = c ? c.name : 'BabyTrack';
+    $('#child-name').textContent = c ? c.name : APP.short;
     $('#child-age').textContent = c ? `${babyAge(c.birthDate)} · nac. ${fmtDateES(c.birthDate)}` : 'Añade un niño para empezar';
     $('#child-avatar').textContent = c && c.emoji ? c.emoji : '👶';
   },
@@ -139,7 +157,7 @@ const App = {
     if (Store.scope === 'local') txt.textContent = 'Solo este móvil';
     else if (s === 'syncing') txt.textContent = 'Sincronizando…';
     else if (s === 'offline') txt.textContent = dirty ? 'Sin conexión · pendiente' : 'Sin conexión';
-    else if (s === 'error') txt.textContent = 'Error';
+    else if (s === 'error') txt.textContent = '⚠️ Ver aviso';
     else if (s === 'ok' && Store.lastSync) txt.textContent = '✓ ' + Store.lastSync.toTimeString().slice(0, 5);
     else txt.textContent = '…';
   }
@@ -157,40 +175,108 @@ const Gate = {
     if (bind) bind(g);
   },
 
+  /** Primera pantalla: cuatro caminos, sin tecnicismos */
   welcome() {
+    const opt = (id, icon, title, text) => `<button class="gate-opt" id="${id}"><span>${icon}</span><div><b>${title}</b><small>${text}</small></div></button>`;
     this.show(`
       <div class="gate-logo">👶</div>
-      <h1>BabyTrack familiar</h1>
-      <p class="center muted small">Registro del bebé, permisos y regalos, compartido entre vuestros móviles a través de un repositorio privado de GitHub.</p>
-      <details class="mt"><summary class="bold">¿Qué necesito? (5 minutos, una sola vez)</summary>
+      <h1>${esc(APP.name)}</h1>
+      <p class="center muted small">Apunta tomas, pañales, sueño, peso y más. ¿Cómo quieres usarla?</p>
+      ${opt('o-local', '📱', 'Solo en este móvil', 'Empiezas ya, sin cuentas. Los datos no salen de aquí.')}
+      ${opt('o-share', '👨‍👩‍👧', 'Compartida entre dos móviles', 'Los dos apuntáis a la vez. Pide una cuenta gratis de GitHub y unos 10 minutos.')}
+      ${opt('o-link', '🔗', 'Tengo un enlace', 'Tu pareja ya la usa y te ha enviado un enlace.')}
+      ${opt('o-copy', '♻️', 'Recuperar una copia', 'Tienes un archivo .json descargado de la app.')}
+      <p class="tiny muted center" style="margin:14px 0 0">No es un producto médico ni sustituye al pediatra. Quien te ha pasado la app no puede ver tus datos.</p>`,
+    g => {
+      $('#o-local', g).onclick = () => this.local();
+      $('#o-share', g).onclick = () => this.github();
+      $('#o-link', g).onclick = () => this.link();
+      $('#o-copy', g).onclick = () => this.local(true);
+    });
+  },
+  back: '<button class="btn btn-ghost btn-sm" id="g-back">◀ Volver</button>',
+
+  local(copy) {
+    this.show(`${this.back}
+      <div class="gate-logo">${copy ? '♻️' : '📱'}</div>
+      <h1>${copy ? 'Recuperar una copia' : 'Solo en este móvil'}</h1>
+      <label class="lbl">Tu nombre</label>
+      <input class="input" id="w-user" placeholder="Ej. Papá">
+      ${copy ? '<label class="lbl">Archivo de la copia (.json)</label><input class="input" type="file" accept=".json,application/json" id="w-file">' : ''}
+      <div class="gate-note"><b>Importante para no perder nada:</b>
+        <ul><li><b>Antes de empezar, añádela a la pantalla de inicio y ábrela desde el icono.</b> En iPhone, lo que apuntes en el navegador no pasa al icono y puede borrarse tras unos días sin abrirla.</li>
+        <li><b>Descarga una copia cada semana</b> en ⚙️ Ajustes. La app te lo recordará.</li>
+        <li>Si pierdes el móvil o borras los datos del navegador, sin copia no se pueden recuperar.</li></ul></div>
+      <button class="btn btn-primary btn-block mt" id="w-local">Empezar</button>
+      <p class="tiny muted center">Más adelante podrás compartirla con otro móvil sin perder nada.</p>`,
+    g => {
+      $('#g-back', g).onclick = () => this.welcome();
+      $('#w-local', g).onclick = async () => {
+        const user = $('#w-user', g).value.trim() || 'Yo';
+        if (copy) {
+          const f = $('#w-file', g).files[0];
+          if (!f) return toast('Elige el archivo de la copia', { tone: 'warn' });
+          let raw;
+          try { raw = JSON.parse(await f.text()); } catch (_) { raw = null; }
+          if (!raw || !raw.nino || !raw.control) return toast('Ese archivo no es una copia completa de la app', { tone: 'err', ms: 5000 });
+          Backup.seedLocal(raw);
+        }
+        const cfg = { mode: 'local', user };
+        localStorage.setItem(LS.cfg, JSON.stringify(cfg));
+        App.cfg = cfg;
+        try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) { /* opcional */ }
+        App.start({ mode: 'local', user });
+      };
+    });
+  },
+
+  link() {
+    this.show(`${this.back}
+      <div class="gate-logo">🔗</div>
+      <h1>Tengo un enlace</h1>
+      <p class="small muted">En el móvil que ya la usa: <b>⚙️ Ajustes → Conectar otro móvil → Copiar</b>. Envíalo por un chat privado y pégalo aquí.</p>
+      <textarea class="input" id="w-link" rows="4" placeholder="https://.../#setup=..."></textarea>
+      <button class="btn btn-primary btn-block mt" id="w-join">Usar enlace</button>`,
+    g => {
+      $('#g-back', g).onclick = () => this.welcome();
+      $('#w-join', g).onclick = () => {
+        const mm = $('#w-link', g).value.trim().match(/setup=([\w-]+)/);
+        if (!mm) return toast('Ese texto no contiene un enlace de configuración', { tone: 'warn' });
+        this.join(mm[1]);
+      };
+    });
+  },
+
+  /** fromLocal: ya hay datos en este móvil y se van a subir al repositorio */
+  github(fromLocal) {
+    this.show(`${this.back}
+      <div class="gate-logo">👨‍👩‍👧</div>
+      <h1>Compartida entre dos móviles</h1>
+      ${fromLocal ? '<p class="small center">Lo que ya tienes apuntado en este móvil <b>se conserva</b> y se sube a tu repositorio.</p>' : ''}
+      <details class="mt"><summary class="bold">¿Qué necesito? (10 minutos, una sola vez)</summary>
         <ol class="steps small">
-          <li>Crea en GitHub un repositorio <b>privado</b> vacío, por ejemplo <code>babytrack-datos</code>.</li>
-          <li>Ve a <b>Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</b>.</li>
-          <li>En <i>Repository access</i> elige <b>Only select repositories</b> → ese repositorio.</li>
+          <li>Crea una cuenta gratis en <b>github.com</b>, si no tienes.</li>
+          <li>Crea un repositorio <b>Private</b> llamado <code>${esc(APP.repo)}</code>, con la casilla <i>Add a README</i> marcada.</li>
+          <li>Entra en <b>Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</b>.</li>
+          <li>En <i>Repository access</i> elige <b>Only select repositories</b> y ese repositorio.</li>
           <li>En <i>Permissions → Repository permissions</i> pon <b>Contents: Read and write</b>.</li>
-          <li>Copia el token (empieza por <code>github_pat_</code>) y pégalo aquí.</li>
+          <li>Copia el token (empieza por <code>github_pat_</code>) y pégalo aquí. No se lo envíes a nadie.</li>
         </ol>
       </details>
-      <label class="lbl">Usuario de GitHub (propietario del repo)</label>
+      <label class="lbl">Tu usuario de GitHub</label>
       <input class="input" id="w-owner" autocapitalize="off" autocomplete="off" placeholder="tu-usuario">
       <label class="lbl">Repositorio privado de datos</label>
-      <input class="input" id="w-repo" autocapitalize="off" autocomplete="off" value="babytrack-datos">
+      <input class="input" id="w-repo" autocapitalize="off" autocomplete="off" value="${esc(APP.repo)}">
       <label class="lbl">Token de acceso</label>
       <input class="input" id="w-token" type="password" autocomplete="off" placeholder="github_pat_...">
       <label class="lbl">Tu nombre (aparece en lo que registres)</label>
-      <input class="input" id="w-user" placeholder="Ej. Papá">
+      <input class="input" id="w-user" placeholder="Ej. Papá" value="${esc(fromLocal ? Store.user : '')}">
       <label class="lbl">Contraseña familiar (para abrir la app)</label>
       <input class="input" id="w-pass" type="password" autocomplete="new-password">
       <input class="input mt" id="w-pass2" type="password" autocomplete="new-password" placeholder="Repite la contraseña">
-      <button class="btn btn-primary btn-block mt" id="w-go">Conectar</button>
-      <div class="card mt" style="box-shadow:none">
-        <div class="bold">📲 ¿Ya lo usáis en otro móvil?</div>
-        <p class="small muted" style="margin:4px 0 8px">Pega aquí el enlace de <b>⚙️ Ajustes → Conectar otro móvil</b> y no tendrás que poner el token.</p>
-        <textarea class="input" id="w-link" rows="2" placeholder="https://.../#setup=..."></textarea>
-        <button class="btn btn-block mt" id="w-join">Usar enlace</button>
-      </div>
-      <button class="btn btn-ghost btn-block mt small" id="w-local">Probar sin GitHub (datos solo en este dispositivo)</button>`,
+      <button class="btn btn-primary btn-block mt" id="w-go">Conectar</button>`,
     g => {
+      $('#g-back', g).onclick = () => { if (fromLocal) location.reload(); else this.welcome(); };
       $('#w-go', g).onclick = async () => {
         const owner = $('#w-owner', g).value.trim(), repo = $('#w-repo', g).value.trim();
         const token = $('#w-token', g).value.trim(), user = $('#w-user', g).value.trim();
@@ -198,24 +284,12 @@ const Gate = {
         if (!owner || !repo || !token || !user) return toast('Rellena todos los campos', { tone: 'warn' });
         if (pass.length < 4) return toast('La contraseña debe tener al menos 4 caracteres', { tone: 'warn' });
         if (pass !== pass2) return toast('Las contraseñas no coinciden', { tone: 'warn' });
-        await this.connect({ owner, repo, token, user, pass, btn: $('#w-go', g) });
-      };
-      $('#w-join', g).onclick = () => {
-        const mm = $('#w-link', g).value.trim().match(/setup=([\w-]+)/);
-        if (!mm) return toast('Ese texto no contiene un enlace de configuración', { tone: 'warn' });
-        this.join(mm[1]);
-      };
-      $('#w-local', g).onclick = () => {
-        const user = $('#w-user', g).value.trim() || 'Yo';
-        const cfg = { mode: 'local', user };
-        localStorage.setItem(LS.cfg, JSON.stringify(cfg));
-        App.cfg = cfg;
-        App.start({ mode: 'local', user });
+        await this.connect({ owner, repo, token, user, pass, btn: $('#w-go', g), fromLocal });
       };
     });
   },
 
-  async connect({ owner, repo, token, user, pass, btn, box }) {
+  async connect({ owner, repo, token, user, pass, btn, box, fromLocal }) {
     btn.disabled = true; btn.textContent = 'Comprobando…';
     try {
       const info = await new GitHubBackend(owner, repo, token).check();
@@ -226,9 +300,10 @@ const Gate = {
       localStorage.setItem(LS.tok, JSON.stringify({ t: token, exp: Date.now() + 30 * 86400000 }));
       App.cfg = cfg;
       history.replaceState(null, '', location.pathname + location.search);
-      App.start({ mode: 'github', owner, repo, token, user });
+      if (fromLocal) Backup.localToRepo(`${owner}/${repo}`);
+      App.start({ mode: 'github', owner, repo, token, user, openAll: fromLocal });
     } catch (e) {
-      const msg = e.status === 401 ? 'Token no válido' : e.status === 404 ? 'No encuentro el repositorio (¿nombre correcto? ¿el token tiene acceso a él?)' : (e instanceof TypeError ? 'Sin conexión a internet' : e.message);
+      const msg = e.status === 401 ? 'Token no válido' : e.status === 404 ? 'No encuentro el repositorio (¿nombre correcto? ¿el token tiene acceso a él?)' : e.message;
       toast(msg, { tone: 'err', ms: 6000 });
       btn.disabled = false; btn.textContent = 'Conectar';
     }
@@ -326,9 +401,10 @@ const Children = {
     const c = child || { name: '', birthDate: isoDate(), padreName: prev.padreName || App.cfg && App.cfg.user || '', madreName: prev.madreName || '', emoji: '👶' };
     Sheet.open(`
       <h3 class="sheet-title">${child ? 'Editar niño' : first ? '¡Bienvenidos! Datos del bebé' : 'Añadir niño'}</h3>
-      ${first ? '<p class="small muted">Si ya tienes los archivos JSON de las apps antiguas, después podrás importarlos en ⚙️ Ajustes.</p>' : ''}
+      ${first ? '<p class="small muted">Si aún no ha nacido, pon la fecha prevista: podrás cambiarla después.</p>' : ''}
       <label class="lbl">Nombre</label><input class="input" id="k-name" value="${esc(c.name)}" placeholder="Nombre del bebé">
       <label class="lbl">Fecha de nacimiento</label><input class="input" type="date" id="k-birth" value="${esc(c.birthDate)}">
+      <label class="lbl">Semanas de gestación (solo si nació antes de la 37)</label><input class="input" type="number" inputmode="numeric" min="22" max="42" id="k-gest" value="${esc(c.gestWeeks || '')}" placeholder="Vacío si nació a término">
       <label class="lbl">Sexo (para los percentiles OMS)</label>
       ${EntryForm.seg('ksex', [['M', '👦 Niño'], ['F', '👧 Niña']], c.sex || '')}
       <div class="grid2">
@@ -351,7 +427,9 @@ const Children = {
         $('#k-ok', body).onclick = async () => {
           const name = $('#k-name', body).value.trim(), birthDate = $('#k-birth', body).value;
           if (!name || !birthDate) return toast('Nombre y fecha son obligatorios', { tone: 'warn' });
-          const fields = { name, birthDate, sex, padreName: $('#k-p', body).value.trim() || 'Papá', madreName: $('#k-m', body).value.trim() || 'Mamá', emoji };
+          const gw = Number($('#k-gest', body).value) || 0;
+          if (gw && (gw < 22 || gw > 42)) return toast('Semanas de gestación: entre 22 y 42', { tone: 'warn' });
+          const fields = { name, birthDate, sex, gestWeeks: gw || '', padreName: $('#k-p', body).value.trim() || 'Papá', madreName: $('#k-m', body).value.trim() || 'Mamá', emoji };
           let id = child && child.id;
           Store.update('ninos.json', d => {
             if (id) Object.assign(d.children.find(k => k.id === id), fields, { updatedAt: Date.now() });
@@ -385,7 +463,7 @@ const Settings = {
       <div class="card">
         <h3 class="card-title">Sincronización</h3>
         ${cfg.mode === 'local'
-          ? '<p class="small">Modo prueba: los datos solo están en este dispositivo.</p>'
+          ? `<p class="small" style="margin-top:0">📱 Los datos están <b>solo en este móvil</b>. Última copia: <b>${Backup.lastText()}</b>.</p><button class="btn btn-sm" id="s-tohub">👨‍👩‍👧 Compartir con otro móvil</button>`
           : `<p class="small" style="margin:0">Repositorio: <b>${esc(cfg.owner)}/${esc(cfg.repo)}</b><br>Estado: ${esc(statusTxt)}${Store.lastSync ? '<br>Última: ' + Store.lastSync.toLocaleTimeString('es-ES') : ''}</p>
              <div class="row-wrap mt"><button class="btn btn-sm" id="s-sync">🔄 Sincronizar ahora</button><button class="btn btn-sm" id="s-share">📲 Conectar otro móvil</button></div>`}
         <label class="lbl">Tu nombre</label>
@@ -394,11 +472,10 @@ const Settings = {
       <div class="card">
         <h3 class="card-title">Datos de ${esc(App.child ? App.child.name : '')}</h3>
         <div class="row-wrap">
-          <label class="btn btn-sm">⬆️ Importar histórico BabyTrack<input type="file" accept=".json,application/json" id="s-imp-ctl" class="hidden"></label>
-          <label class="btn btn-sm">⬆️ Importar plan de permisos<input type="file" accept=".json,application/json" id="s-imp-perm" class="hidden"></label>
-          <button class="btn btn-sm" id="s-export">⬇️ Descargar copia (.json)</button>
+          <button class="btn btn-sm btn-primary" id="s-export">⬇️ Descargar copia (.json)</button>
+          <label class="btn btn-sm">♻️ Restaurar copia<input type="file" accept=".json,application/json" id="s-imp" class="hidden"></label>
         </div>
-        <p class="tiny muted">Importar añade los registros que falten; no borra nada.</p>
+        <p class="tiny muted">Restaurar junta la copia con lo que ya hay: añade lo que falte y no borra nada. También admite los archivos de las apps antiguas.</p>
       </div>
       <div class="card">
         <h3 class="card-title">Apariencia y seguridad</h3>
@@ -424,16 +501,16 @@ const Settings = {
         on('s-pass', () => this.changePass());
         on('s-reload', () => location.reload());
         on('s-logout', async () => {
-          if (!(await confirmSheet('Desconectar', 'Se borra la configuración y la copia local de este móvil. Lo que no se haya sincronizado se perderá. Los datos de GitHub no se tocan.', 'Desconectar', true))) return;
-          Object.keys(localStorage).filter(k => k.startsWith('bt_')).forEach(k => localStorage.removeItem(k));
+          if (!(await confirmSheet('Desconectar', App.cfg.mode === 'local' ? 'SE BORRARÁN TODOS LOS DATOS de este móvil y no se podrán recuperar. Descarga antes una copia.' : 'Se borra la configuración y la copia local de este móvil. Lo que no se haya sincronizado se perderá. Los datos de GitHub no se tocan.', 'Desconectar', true))) return;
+          Object.keys(localStorage).filter(k => k.startsWith(APP.id + '_')).forEach(k => localStorage.removeItem(k));
           location.reload();
         });
         $$('[data-seg="theme"] button', body).forEach(b => b.onclick = () => {
           $$('[data-seg="theme"] button', body).forEach(x => x.classList.toggle('on', x === b));
           Theme.set(b.dataset.val);
         });
-        $('#s-imp-ctl', body).onchange = ev => this.importFile(ev, 'control');
-        $('#s-imp-perm', body).onchange = ev => this.importFile(ev, 'permisos');
+        $('#s-imp', body).onchange = ev => this.importFile(ev);
+        on('s-tohub', () => { Sheet.close(); Gate.github(true); });
       }
     });
   },
@@ -454,7 +531,7 @@ const Settings = {
           catch (_) { $('#sh-url', body).select(); document.execCommand('copy'); toast('Enlace copiado'); }
         };
         const s = $('#sh-share', body);
-        if (s) s.onclick = () => navigator.share({ title: 'BabyTrack', url }).catch(() => {});
+        if (s) s.onclick = () => navigator.share({ title: APP.short, url }).catch(() => {});
       }
     });
   },
@@ -482,15 +559,16 @@ const Settings = {
     });
   },
 
-  async importFile(ev, kind) {
+  async importFile(ev) {
     const f = ev.target.files[0];
     ev.target.value = '';
     if (!f || !App.child) return;
     let raw;
     try { raw = JSON.parse(await f.text()); } catch (_) { return toast('El archivo no es un JSON válido', { tone: 'err' }); }
     const now = Date.now();
-    if (kind === 'control') {
-      if (!raw || !Array.isArray(raw.entries)) return toast('No parece un histórico de BabyTrack', { tone: 'err' });
+    if (raw && raw.nino && raw.control) return Backup.restore(raw);
+    if (!raw || (!Array.isArray(raw.entries) && !raw.cells)) return toast('Ese archivo no es una copia de la app', { tone: 'err' });
+    if (Array.isArray(raw.entries)) {
       const inc = DOC_TYPES.control.normalize(raw).entries;
       let added = 0;
       Store.update(Ctl.path(), d => {
@@ -505,7 +583,6 @@ const Settings = {
       toast(`✅ ${added} registros importados${inc.length - added ? ` (${inc.length - added} ya estaban)` : ''}`, { ms: 5000 });
       if (bd && bd !== App.child.birthDate) toast(`Ojo: el archivo indica nacimiento ${fmtDateES(bd)}`, { tone: 'warn', ms: 6000 });
     } else {
-      if (!raw || !raw.cells) return toast('No parece un plan de permisos', { tone: 'err' });
       const plan = DOC_TYPES.permisos.normalize(raw);
       Object.values(plan.cells).forEach(c => { c.u = now; });
       plan.metaUpdatedAt = now;
@@ -519,7 +596,7 @@ const Settings = {
     App.render();
   },
 
-  exportAll() {
+  async exportAll() {
     const c = App.child;
     const out = {
       exportado: new Date().toISOString(),
@@ -527,9 +604,92 @@ const Settings = {
       control: Store.get(Ctl.path()),
       permisos: Store.get(Perm.path()),
       regalos: Store.get(Gifts.path()),
-      salud: Store.get(Health.path())
+      salud: Store.get(Health.path()),
+      fotos: await Backup.photos()
     };
-    download(`babytrack_${slug(c.name)}_${isoDate()}.json`, JSON.stringify(out, null, 1));
+    localStorage.setItem(LS.copy, String(Date.now()));
+    download(`${slug(APP.short)}_${slug(c.name)}_${isoDate()}.json`, JSON.stringify(out, null, 1));
+  }
+};
+
+/* ==========================================================================
+   Copias: descargar, restaurar y pasar de «solo este móvil» a compartida
+   ========================================================================== */
+const Backup = {
+  KINDS: ['control', 'permisos', 'regalos', 'salud'],
+  last() { return Number(localStorage.getItem(LS.copy)) || 0; },
+  lastText() {
+    if (!this.last()) return 'ninguna todavía';
+    const d = daysBetween(isoDate(new Date(this.last())), isoDate());
+    return d === 0 ? 'hoy' : d === 1 ? 'ayer' : `hace ${d} días`;
+  },
+  /** En «solo este móvil»: avisa si hay datos y lleva 7 días o más sin copia */
+  due() {
+    if (Store.scope !== 'local' || Ctl.all().length < 15) return false;
+    return Date.now() - this.last() > 7 * 86400000;
+  },
+
+  /** Fotos de los regalos, para que la copia esté completa */
+  async photos() {
+    const out = {};
+    for (const g of Gifts.all()) for (const p of [g.photo, g.ticket]) {
+      if (!p) continue;
+      try {
+        const pend = localStorage.getItem(Store.blobKey(p));
+        if (pend) { out[p] = pend; continue; }
+        const r = await Store.backend.get(p);
+        if (r) out[p] = 'data:image/jpeg;base64,' + bytesToB64(r.bytes);
+      } catch (_) { toast('⚠️ Alguna foto no se ha podido incluir en la copia', { tone: 'warn' }); return out; }
+    }
+    return out;
+  },
+
+  /** Deja una copia lista para arrancar en un móvil vacío */
+  seedLocal(raw) {
+    const put = (p, data) => localStorage.setItem(`${APP.id}_doc:local:${p}`, JSON.stringify({ data, dirty: true }));
+    put('ninos.json', { version: 1, children: [raw.nino] });
+    for (const k of this.KINDS) put(`ninos/${raw.nino.id}/${k}.json`, DOC_TYPES[k].normalize(raw[k]));
+    for (const [p, url] of Object.entries(raw.fotos || {})) if (/^data:image\//.test(url)) localStorage.setItem(`${APP.id}_localrepo:${p}`, url.split(',')[1]);
+    localStorage.setItem(LS.child, raw.nino.id);
+  },
+
+  /** Junta una copia con lo que ya hay: gana lo más reciente y no se borra nada */
+  async restore(raw) {
+    const kid = raw.nino, known = Children.list().find(k => k.id === kid.id);
+    const n = (raw.control.entries || []).filter(e => !e.deleted).length;
+    if (!(await confirmSheet('Restaurar copia', `Copia de ${kid.name} con ${n} registros. ${known ? 'Se junta con lo que ya hay' : 'Se añade como otro niño'}; no se borra nada.`, 'Restaurar'))) return;
+    if (!known) Store.update('ninos.json', d => {
+      const old = d.children.find(k => k.id === kid.id);
+      if (old) Object.assign(old, kid, { deleted: false, updatedAt: Date.now() }); else d.children.push(kid);
+    });
+    let before = 0;
+    for (const k of this.KINDS) {
+      const path = `ninos/${kid.id}/${k}.json`;
+      await Store.ensureLoaded(path, k);
+      if (k === 'control') before = Store.get(path).entries.filter(e => !e.deleted).length;
+      const merged = DOC_TYPES[k].merge(Store.get(path), DOC_TYPES[k].normalize(raw[k]));
+      Store.update(path, d => { Object.keys(d).forEach(x => delete d[x]); Object.assign(d, merged); });
+    }
+    const gifts = JSON.stringify(Store.get(`ninos/${kid.id}/regalos.json`));
+    for (const [p, url] of Object.entries(raw.fotos || {})) if (/^data:image\//.test(url) && gifts.includes(p)) Store.putBlob(p, url);
+    await App.openChild(kid.id);
+    toast(`✅ Copia restaurada: ${Ctl.all().length - before} registros añadidos, ${Ctl.all().length} en total`, { ms: 6000 });
+  },
+
+  /** Pasa lo guardado en este móvil al espacio del repositorio; se sube al conectar */
+  localToRepo(scope) {
+    const a = `${APP.id}_doc:local:`, r = `${APP.id}_localrepo:`, pend = [];
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith(a)) {
+        const v = JSON.parse(localStorage.getItem(k));
+        localStorage.setItem(`${APP.id}_doc:${scope}:${k.slice(a.length)}`, JSON.stringify({ data: v.data, dirty: true }));
+      } else if (k.startsWith(r) && k.endsWith('.jpg')) {
+        const p = k.slice(r.length);
+        localStorage.setItem(`${APP.id}_blob:${scope}:${p}`, 'data:image/jpeg;base64,' + localStorage.getItem(k));
+        pend.push(p);
+      }
+    }
+    if (pend.length) localStorage.setItem(`${APP.id}_pending_blobs:${scope}`, JSON.stringify(pend));
   }
 };
 

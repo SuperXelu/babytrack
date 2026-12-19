@@ -106,7 +106,7 @@ const Health = {
   upsert(list, rec) {
     Store.update(this.path(), d => {
       const cur = d[list].find(x => x.id === rec.id);
-      if (cur) Object.assign(cur, rec, { updatedAt: Date.now(), by: Store.user });
+      if (cur) Object.assign(cur, rec, { updatedAt: Ctl.stamp(cur), by: Store.user });
       else d[list].push({ createdAt: new Date().toISOString(), ...rec, updatedAt: Date.now(), by: Store.user });
     });
     App.render();
@@ -127,7 +127,7 @@ const Health = {
     const m = this.meds().find(x => x.id === medId);
     if (!m) return;
     const today = isoDate();
-    Ctl.add({ date: today, time: App.selDate === today ? RegistroView.effectiveTime() : nowHHMM(), category: 'med', medId: m.id, medName: m.name, dose: m.dose || '' });
+    Ctl.add({ date: today, time: RegistroView.date() === today ? RegistroView.effectiveTime() : nowHHMM(), category: 'med', medId: m.id, medName: m.name, dose: m.dose || '' });
   }
 };
 
@@ -186,7 +186,7 @@ const SaludView = {
         <div>
           <div class="card">
             <div class="row-between"><h3 class="card-title">💊 Medicación de hoy</h3><button class="btn btn-sm" id="med-add">＋ Medicina</button></div>
-            ${meds.length ? meds.map(medRow).join('') : '<div class="empty">Añade aquí la vitamina D u otras medicinas diarias.<br>Saldrán como recordatorio en «Ahora mismo» hasta que se den.</div>'}
+            ${meds.length ? meds.map(medRow).join('') : '<div class="empty">Añade aquí la vitamina D u otras medicinas diarias.<br>Saldrán como recordatorio en «Apuntar» hasta que se den.</div>'}
           </div>
           <div class="card">
             <div class="row-between"><h3 class="card-title">📈 Crecimiento (percentiles OMS)</h3><button class="btn btn-sm" id="go-graf">Ver gráficas</button></div>
